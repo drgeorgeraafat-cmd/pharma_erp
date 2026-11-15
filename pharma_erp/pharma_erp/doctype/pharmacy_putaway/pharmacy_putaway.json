@@ -10,6 +10,8 @@
   "warehouse",
   "source_voucher_type",
   "source_voucher_no",
+  "automatic_putaway",
+  "source_event_key",
   "items",
   "remarks"
  ],
@@ -44,6 +46,22 @@
    "options": "source_voucher_type"
   },
   {
+   "fieldname": "automatic_putaway",
+   "fieldtype": "Check",
+   "label": "Automatic Putaway after Stock-in",
+   "default": "0",
+   "read_only": 1,
+   "depends_on": "eval:doc.automatic_putaway"
+  },
+  {
+   "fieldname": "source_event_key",
+   "fieldtype": "Data",
+   "label": "Source Event Key",
+   "read_only": 1,
+   "hidden": 1,
+   "unique": 1
+  },
+  {
    "fieldname": "items",
    "fieldtype": "Table",
    "label": "Items",
@@ -59,7 +77,7 @@
  "index_web_pages_for_search": 0,
  "istable": 0,
  "links": [],
- "modified": "2026-08-22 00:00:00.000000",
+ "modified": "2026-11-14 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Pharma Erp",
  "name": "Pharmacy Putaway",

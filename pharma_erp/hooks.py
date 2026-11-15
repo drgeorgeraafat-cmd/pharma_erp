@@ -691,3 +691,21 @@ else:
         _pos_location_before_cancel_list.append(_pos_location_cancel_hook)
     _pos_location_sales_invoice_events["before_cancel"] = _pos_location_before_cancel_list
 # END STEP2B POS LOCATION CANCEL REVERSAL R1
+
+# BEGIN PHARMA v0.9.3 AUTOMATIC PUTAWAY STOCK-IN R1
+for _apw_source_type, _apw_suffix in (
+    ("Purchase Receipt", "purchase_receipt"),
+    ("Purchase Invoice", "purchase_invoice"),
+):
+    _apw_source_events = doc_events.setdefault(_apw_source_type, {})
+    _step2b_merge_hook(
+        _apw_source_events,
+        "on_submit",
+        f"pharma_erp.automatic_putaway.on_submit_{_apw_suffix}",
+    )
+    _step2b_merge_hook(
+        _apw_source_events,
+        "before_cancel",
+        f"pharma_erp.automatic_putaway.before_cancel_{_apw_suffix}",
+    )
+# END PHARMA v0.9.3 AUTOMATIC PUTAWAY STOCK-IN R1

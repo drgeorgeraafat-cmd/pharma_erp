@@ -17,6 +17,8 @@
   "require_expiry_date",
   "require_manager_approval_for_auto_batch",
   "auto_batch_prefix",
+  "automatic_putaway_section",
+  "enable_automatic_putaway",
   "pricing_control_section",
   "retail_price_update_policy",
   "selling_price_list",
@@ -141,6 +143,18 @@
    "fieldname": "auto_batch_prefix",
    "fieldtype": "Data",
    "label": "Automatic Batch Prefix"
+  },
+  {
+   "fieldname": "automatic_putaway_section",
+   "fieldtype": "Section Break",
+   "label": "Automatic Putaway after Stock-in"
+  },
+  {
+   "fieldname": "enable_automatic_putaway",
+   "fieldtype": "Check",
+   "label": "Enable Automatic Putaway after Stock-in",
+   "default": "0",
+   "description": "Allocate accepted stock from new Purchase Receipts and stock-updating Purchase Invoices using Item Location Rules. An Item rule overrides its Item Group rule. Unmatched quantities remain Unallocated. This does not enable POS Location Stock Control."
   },
   {
    "fieldname": "pricing_control_section",
@@ -451,7 +465,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-07-09 00:00:00.000000",
+ "modified": "2026-11-14 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Pharma Erp",
  "name": "Pharmacy Purchase Settings",
