@@ -114,9 +114,13 @@ def adjust_balance(*, warehouse: str, location: str, item_code: str, batch_no: O
     if flags.get("has_batch_no") and not batch_key:
         frappe.throw(_("Batch is required for batched item {0}.").format(frappe.bold(item_code)))
 
+    from pharma_erp.online_stock import lock_scope, held_qty
+    lock_scope(item_code, warehouse)
     row = _balance_row_for_update(warehouse, location, item_code, batch_key)
     current = flt(row.qty if row else 0, 6)
     new_qty = flt(current + delta, 6)
+    if delta < 0 and new_qty + EPSILON < held_qty(item_code, warehouse, location=location, batch_no=batch_key, for_update=True):
+        frappe.throw(_("This location quantity is reserved for an online order."))
     if new_qty < -EPSILON:
         frappe.throw(_("Location stock cannot become negative for {0} at {1}.").format(frappe.bold(item_code), frappe.bold(location)))
 

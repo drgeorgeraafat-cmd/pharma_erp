@@ -359,6 +359,8 @@ def _snapshot(order) -> dict[str, Any]:
     return {
         "name": order.name,
         "status": order.status,
+        "stock_fulfilment_status": order.get("custom_online_stock_state") or "Legacy",
+        "reservation_order": order.get("custom_online_stock_sales_order") or "",
         "source_channel": order.source_channel,
         "external_reference": order.external_reference,
         "customer": order.customer or "",
@@ -568,6 +570,8 @@ def get_review_queue(
             "payment_timing",
             "payment_method",
             "payment_status",
+            "custom_online_stock_state",
+            "custom_online_stock_sales_order",
             "custom_final_confirmation_readiness_status",
             "custom_payment_selection_status",
             "custom_order_confirmation_readiness_status",
@@ -598,6 +602,10 @@ def get_review_queue(
         order_by="creation desc",
         limit_page_length=max(1, min(200, cint(page_length) or 50)),
     )
+
+    for row in rows:
+        row["stock_fulfilment_status"] = row.get("custom_online_stock_state") or "Legacy"
+        row["reservation_order"] = row.get("custom_online_stock_sales_order") or ""
 
     counts = Counter(str(row.get("status") or "") for row in rows)
     return {
@@ -922,7 +930,9 @@ def apply_stock_review(
                 )
             _warehouse_state(warehouse, order.company)
             stock = _item_stock(checked_item_code, warehouse)
-            if approved_qty > stock["actual_qty"] + 0.000001:
+            from pharma_erp.online_stock import managed, assert_review_qty
+            assert_review_qty(order, checked_item_code, approved_qty, order_row.uom)
+            if not managed(order) and approved_qty > stock["actual_qty"] + 0.000001:
                 frappe.throw(
                     _(
                         "Approved Qty {0} exceeds Actual Qty {1} for item {2} in warehouse {3}."

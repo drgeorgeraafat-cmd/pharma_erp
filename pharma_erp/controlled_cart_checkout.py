@@ -682,6 +682,8 @@ def create_online_order(payload: str | dict[str, Any] | None = None) -> dict[str
         submitted_warehouse=None,
     )
 
+    from pharma_erp.online_stock import validate_checkout_stock
+    validate_checkout_stock(cart, branch_context, fulfilment_method)
     payment_values = _checkout_payment_values(data, fulfilment_method, cart)
     formatted_address = ", ".join(
         value for value in (address_line1, address_line2, city, state, country) if value

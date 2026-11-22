@@ -99,6 +99,13 @@ def validate_linked_online_order_invoice(doc, method=None):
     if not order:
         return
 
+    from pharma_erp.online_stock import managed, managed_return, validate_return, validate_invoice
+    if managed_return(doc):
+        validate_return(doc)
+        return
+    if managed(order):
+        validate_invoice(order, doc, final=method == "before_submit")
+        return
     if cint(doc.is_return):
         frappe.throw(_("A return/credit note cannot be the active invoice of an Online Order."))
     if cint(doc.is_pos):
@@ -303,6 +310,9 @@ def _bind_pharmacy_pickup_invoice_to_active_shift(doc, order):
 
 
 def before_submit_linked_online_order_invoice(doc, method=None):
+    from pharma_erp.online_stock import managed_return
+    if managed_return(doc):
+        return
     order = _get_order(doc)
     if not order:
         return
@@ -357,6 +367,9 @@ def _save_order_status(order, target_status, delivery_snapshot=""):
 
 
 def on_submit_linked_online_order_invoice(doc, method=None):
+    from pharma_erp.online_stock import managed_return
+    if managed_return(doc):
+        return
     order = _get_order(doc)
     if not order:
         return
@@ -396,6 +409,9 @@ def on_submit_linked_online_order_invoice(doc, method=None):
 
 
 def sync_online_order_after_invoice_update(doc, method=None):
+    from pharma_erp.online_stock import managed_return
+    if managed_return(doc):
+        return
     order = _get_order(doc)
     if not order or cint(doc.docstatus) != 1:
         return
@@ -412,6 +428,9 @@ def sync_online_order_after_invoice_update(doc, method=None):
 
 
 def before_cancel_linked_online_order_invoice(doc, method=None):
+    from pharma_erp.online_stock import managed_return
+    if managed_return(doc):
+        return
     order = _get_order(doc)
     if not order:
         return
@@ -445,6 +464,9 @@ def before_cancel_linked_online_order_invoice(doc, method=None):
 
 
 def on_cancel_linked_online_order_invoice(doc, method=None):
+    from pharma_erp.online_stock import managed_return
+    if managed_return(doc):
+        return
     order = _get_order(doc)
     if not order:
         return

@@ -34,6 +34,13 @@ from pharma_erp.pharma_erp.unified_stock_availability import (
 
 
 ROLE = "Sales"
+
+def _role_for_order(doc):
+    if cint(doc.get("custom_online_stock_owner")):
+        from pharma_erp.online_stock import reservation_role
+        return reservation_role(doc)
+    return ROLE
+
 SRE_DOCTYPE = "Stock Reservation Entry"
 REQUIRED_SRE_FIELDS = (
     "custom_pharmacy_branch",
@@ -131,7 +138,7 @@ def validate_sales_order_reservation_context(doc, method=None):
     requested_branch = _clean(doc.get("custom_pharmacy_branch"))
     context = resolve_role_context(
         company=_clean(doc.company),
-        role=ROLE,
+        role=_role_for_order(doc),
         requested_branch=requested_branch,
         submitted_warehouse=_clean(doc.get("set_warehouse")),
     )
@@ -167,7 +174,9 @@ def _owner_context(doc) -> frappe._dict:
     order = frappe.db.get_value(
         "Sales Order",
         doc.voucher_no,
-        ["name", "docstatus", "company", "custom_pharmacy_branch", "set_warehouse"],
+        ["name", "docstatus", "company", "custom_pharmacy_branch", "set_warehouse"] + (
+            ["custom_online_order", "custom_online_stock_owner"]
+            if frappe.get_meta("Sales Order").has_field("custom_online_stock_owner") else []),
         as_dict=True,
     )
     if not order or cint(order.docstatus) != 1:
@@ -193,7 +202,7 @@ def _owner_context(doc) -> frappe._dict:
 
     context = resolve_role_context(
         company=_clean(order.company),
-        role=ROLE,
+        role=_role_for_order(order),
         requested_branch=_clean(order.custom_pharmacy_branch),
         submitted_warehouse=_clean(doc.warehouse or row.warehouse or order.set_warehouse),
     )
@@ -214,7 +223,7 @@ def _key_for(doc, context: frappe._dict) -> str:
         voucher_detail_no=doc.voucher_detail_no,
         item_code=doc.item_code,
         warehouse=context.warehouse,
-        operational_role=ROLE,
+        operational_role=context.role,
     )
 
 
@@ -247,7 +256,7 @@ def prepare_standard_reservation_entry(doc, method=None):
         )
 
     doc.custom_pharmacy_branch = context.branch
-    doc.custom_operational_role = ROLE
+    doc.custom_operational_role = context.role
     doc.custom_idempotency_key = key
     if not flt(doc.get("custom_original_reserved_qty")):
         doc.custom_original_reserved_qty = normalized_qty(doc.reserved_qty)
@@ -294,7 +303,7 @@ def validate_before_submit_standard_reservation(doc, method=None):
     availability = get_unified_stock_availability(
         item_code=doc.item_code,
         branch=context.branch,
-        operational_role=ROLE,
+        operational_role=context.role,
         warehouse=context.warehouse,
         source_type="stock",
         enforce_permissions=False,
@@ -509,7 +518,7 @@ def reserve_sales_order_item(
         voucher_detail_no=row.name,
         item_code=row.item_code,
         warehouse=row.warehouse,
-        operational_role=ROLE,
+        operational_role=_role_for_order(order),
     )
     existing = _existing_for_key(key, for_update=True)
     if existing:

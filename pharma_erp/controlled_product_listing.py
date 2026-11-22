@@ -164,6 +164,10 @@ def _catalog_select_sql(where_sql: str) -> str:
 
 def _serialise_product(row: dict[str, Any], currency: str) -> dict[str, Any]:
     item_code = row.get("item_code") or ""
+    from pharma_erp.online_stock import public_available
+    live = public_available(item_code, _default_company())
+    if live is False and (row.get("custom_online_availability_status") or "Available") == "Available":
+        row = dict(row, custom_online_availability_status="Temporarily Unavailable")
     price = flt(row.get("customer_price"))
     description_ar = row.get("custom_online_description_ar") or ""
     description_en = row.get("custom_online_description_en") or ""

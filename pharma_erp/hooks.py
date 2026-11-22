@@ -709,3 +709,16 @@ for _apw_source_type, _apw_suffix in (
         f"pharma_erp.automatic_putaway.before_cancel_{_apw_suffix}",
     )
 # END PHARMA v0.9.3 AUTOMATIC PUTAWAY STOCK-IN R1
+
+# BEGIN ONLINE STOCK AND LOCATION FULFILMENT R1
+_online_stock_events = {
+    "Online Order": {"before_save": "before_order_save"},
+    "Stock Reservation Entry": {"before_submit": "validate_online_sre", "before_update_after_submit": "validate_online_sre", "before_cancel": "guard_sre_cancel"},
+    "Sales Order": {"before_cancel": "guard_owner_lifecycle", "before_update_after_submit": "guard_owner_lifecycle"},
+    "Delivery Note": {"validate": "guard_stock_path"},
+    "Sales Invoice": {"before_submit": "generic_before_submit", "on_submit": "on_invoice_submit", "before_cancel": "before_invoice_cancel", "on_cancel": "on_invoice_cancel"},
+}
+for _os_dt, _os_events in _online_stock_events.items():
+    for _os_event, _os_handler in _os_events.items():
+        _step2b_merge_hook(doc_events.setdefault(_os_dt, {}), _os_event, "pharma_erp.online_stock." + _os_handler)
+# END ONLINE STOCK AND LOCATION FULFILMENT R1

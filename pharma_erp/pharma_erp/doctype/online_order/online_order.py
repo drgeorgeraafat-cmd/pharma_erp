@@ -168,6 +168,8 @@ class OnlineOrder(Document):
         self._validate_confirmed_order_lock()
         self._validate_status_guards()
         self._set_status_timestamps()
+        from pharma_erp.online_stock import validate_order
+        validate_order(self)
 
     def _apply_defaults(self):
         if not self.status:
@@ -1169,6 +1171,8 @@ def _build_sales_invoice_draft(order):
     if not invoice.items:
         frappe.throw(_("No approved Online Order items are available for conversion."))
 
+    from pharma_erp.online_stock import attach_invoice
+    mapped_rows = attach_invoice(order, invoice, mapped_rows)
     invoice.run_method("set_missing_values")
 
     # Keep the reviewed Online Order prices authoritative for this draft.
@@ -1271,8 +1275,9 @@ def create_sales_invoice_draft(order_name: str):
     ]
     invoice.insert()
 
-    if cint(invoice.docstatus) != 0 or cint(invoice.update_stock):
-        frappe.throw(_("Controlled conversion must create a non-stock Draft Sales Invoice."))
+    from pharma_erp.online_stock import managed
+    if cint(invoice.docstatus) != 0 or cint(invoice.update_stock) != cint(managed(order)):
+        frappe.throw(_("Controlled conversion created an inconsistent Draft Sales Invoice stock policy."))
 
     # Reload after insert so any legitimate insert-time integration cannot leave
     # the Online Order instance stale. Reconnect child rows by their stable names.

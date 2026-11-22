@@ -466,6 +466,7 @@ class ControlledOnlineOrderReviewPage {
                         <div class="coor-order-time">${this.escape(frappe.datetime.str_to_user(order.creation))}</div>
                     </div>
                     <div class="coor-order-grid">
+                        <div class="coor-meta"><div class="coor-meta-label">المخزون والحجز</div><div class="coor-meta-value">${this.escape(order.stock_fulfilment_status || "Legacy")}<br>${this.escape(order.reservation_order || "-")}</div></div>
                         <div class="coor-meta">
                             <div class="coor-meta-label">العميل والموبايل</div>
                             <div class="coor-meta-value">${this.escape(order.customer_name || order.customer || "غير مربوط")}<br><span dir="ltr">${this.escape(order.mobile_no || "-")}</span></div>
@@ -1110,7 +1111,7 @@ class ControlledOnlineOrderReviewPage {
                     fieldtype: "HTML",
                     options: blockers.length
                         ? `<div class="alert alert-warning"><b>عوائق التحويل:</b>${this.blocker_list(blockers, "")}</div>`
-                        : `<div class="alert alert-success">الطلب جاهز لإنشاء Draft Sales Invoice غير مخزنية في الخطوة التالية. لن يتم إنشاء المستند الآن.</div>`,
+                        : `<div class="alert alert-success">الطلب جاهز لإنشاء مسودة فاتورة مبيعات.</div>`,
                 },
                 {
                     fieldname: "notes",
@@ -1157,7 +1158,7 @@ class ControlledOnlineOrderReviewPage {
                 {
                     fieldname: "draft_summary",
                     fieldtype: "HTML",
-                    options: `<div class="alert alert-success">سيتم إنشاء <b>Draft Sales Invoice</b> بقيمة <b>${this.escape(this.money(context.grand_total, context.currency))}</b>، مع <b>Update Stock = 0</b>. لن يتم Submit أو إنشاء Payment Entry أو GL أو حركة مخزون.</div>`,
+                    options: `<div class="alert alert-success">سيتم إنشاء <b>Draft Sales Invoice</b> بقيمة <b>${this.escape(this.money(context.grand_total, context.currency))}</b>. يمكنك مراجعة إعداد تحديث المخزون في المسودة قبل اعتمادها.</div>`,
                 },
                 {
                     fieldname: "notes",
@@ -1264,7 +1265,7 @@ class ControlledOnlineOrderReviewPage {
                     fieldtype: "HTML",
                     options: `${summary}${blockers.length
                         ? `<div class="alert alert-warning"><b>عوائق الاعتماد:</b>${this.blocker_list(blockers, "")}</div>`
-                        : `<div class="alert alert-success">الفاتورة جاهزة للاعتماد. سيُنشأ GL عند Submit، مع Update Stock = 0 وبدون Payment Entry تلقائي.</div>`}`,
+                        : `<div class="alert alert-success">الفاتورة جاهزة للاعتماد. عند الاعتماد تُسجّل القيود المحاسبية. ${this.stock_effect_message(invoice.update_stock)}</div>`}`,
                 },
                 {
                     fieldname: "notes",
@@ -1292,6 +1293,16 @@ class ControlledOnlineOrderReviewPage {
         dialog.show();
     }
 
+    stock_effect_message(updateStock) {
+        if ([1, "1", true].includes(updateStock)) {
+            return "تُصرف الأصناف المخزنية عند اعتماد الفاتورة (Update Stock = 1).";
+        }
+        if ([0, "0", false].includes(updateStock)) {
+            return "اعتماد هذه الفاتورة لا يغيّر رصيد المخزون (Update Stock = 0).";
+        }
+        return "راجع إعداد Update Stock في الفاتورة قبل الاعتماد.";
+    }
+
     async submit_controlled_sales_invoice(orderName) {
         const context = await this.call(
             "pharma_erp.controlled_online_order_confirmation.get_sales_invoice_submit_context",
@@ -1314,7 +1325,7 @@ class ControlledOnlineOrderReviewPage {
                 {
                     fieldname: "submit_confirmation",
                     fieldtype: "HTML",
-                    options: `<div class="alert alert-warning"><b>إجراء مالي فعلي:</b> سيتم Submit للفاتورة <b>${this.escape(invoice.name)}</b> بقيمة <b>${this.escape(this.money(invoice.grand_total, context.currency))}</b>. سيتم إنشاء GL Entries، وسيظل <b>Update Stock = 0</b>، ولن يُنشأ Payment Entry تلقائي.</div>`,
+                    options: `<div class="alert alert-warning"><b>إجراء مالي فعلي:</b> سيتم Submit للفاتورة <b>${this.escape(invoice.name)}</b> بقيمة <b>${this.escape(this.money(invoice.grand_total, context.currency))}</b>. عند الاعتماد تُسجّل القيود المحاسبية. ${this.stock_effect_message(invoice.update_stock)} التحصيل له خطوة مستقلة.</div>`,
                 },
                 {
                     fieldname: "notes",

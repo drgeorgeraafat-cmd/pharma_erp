@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 import frappe
+from pharma_erp.online_stock import managed
 from frappe import _
 from frappe.utils import cint, flt, getdate, now_datetime, nowdate, strip_html
 
@@ -342,7 +343,7 @@ def _state_snapshot(order) -> dict[str, Any]:
         "creates_sales_invoice": 0,
         "creates_payment_entry": 0,
         "creates_gl_entries": 0,
-        "creates_stock_entries": 0,
+        "creates_stock_entries": cint(managed(order)),
     }
 
 
@@ -673,8 +674,8 @@ def _post_conversion_integrity_blockers(order, invoice=None) -> list[str]:
         blockers.append(_("Conversion Path must be Direct Sales Invoice."))
     if cint(invoice.docstatus) != 0:
         blockers.append(_("The linked Sales Invoice must remain Draft during Step 3B.7."))
-    if cint(invoice.update_stock):
-        blockers.append(_("The linked Sales Invoice Draft must keep Update Stock disabled."))
+    if cint(invoice.update_stock) != cint(managed(order)):
+        blockers.append(_("The linked Sales Invoice Draft stock policy differs from its order."))
     if cint(invoice.is_pos):
         blockers.append(_("The linked Sales Invoice Draft must remain non-POS."))
     if cint(invoice.is_return):
@@ -829,7 +830,7 @@ def _sales_invoice_draft_context(order) -> dict[str, Any]:
         "submits_sales_invoice": 0,
         "creates_payment_entry": 0,
         "creates_gl_entries": 0,
-        "creates_stock_entries": 0,
+        "creates_stock_entries": cint(managed(order)),
     }
 
 
@@ -938,7 +939,7 @@ def create_controlled_sales_invoice_draft(
             "submits_sales_invoice": 0,
             "creates_payment_entry": 0,
             "creates_gl_entries": 0,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     _audit_comment(
@@ -958,7 +959,7 @@ def create_controlled_sales_invoice_draft(
             "submits_sales_invoice": 0,
             "creates_payment_entry": 0,
             "creates_gl_entries": 0,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     result = _sales_invoice_draft_context(order)
@@ -1017,7 +1018,7 @@ def verify_post_conversion_integrity(
             "submits_sales_invoice": 0,
             "creates_payment_entry": 0,
             "creates_gl_entries": 0,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     return _sales_invoice_draft_context(order)
@@ -1177,7 +1178,7 @@ def _sales_invoice_submit_context(order) -> dict[str, Any]:
         "submits_sales_invoice": 1,
         "creates_payment_entry": 0,
         "creates_gl_entries": 1,
-        "creates_stock_entries": 0,
+        "creates_stock_entries": cint(managed(order)),
     }
 
 
@@ -1232,7 +1233,7 @@ def verify_sales_invoice_submit_readiness(
             "submits_sales_invoice": 0,
             "creates_payment_entry": 0,
             "creates_gl_entries": 0,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     return _sales_invoice_submit_context(order)
@@ -1297,10 +1298,11 @@ def submit_controlled_sales_invoice(
         frappe.throw(
             _('Submitted Sales Invoice Due Date is before its Posting Date.')
         )
-    if cint(invoice.update_stock):
-        frappe.throw(_('Submitted Online Order Sales Invoice changed Update Stock.'))
-    if invoice_stock_entries:
-        frappe.throw(_('Controlled Sales Invoice submit created unexpected Stock Ledger Entries.'))
+    if managed(order):
+        from pharma_erp.online_stock import verify_ledger
+        verify_ledger(invoice)
+    elif cint(invoice.update_stock) or invoice_stock_entries:
+        frappe.throw(_('Legacy Online Order invoice created an unexpected stock effect.'))
     if flt(invoice.grand_total) > POST_CONVERSION_TOLERANCE and not invoice_gl_entries:
         frappe.throw(_('Submitted Sales Invoice did not create the expected GL Entries.'))
     if payment_entry_count_before != payment_entry_count_after:
@@ -1357,7 +1359,7 @@ def submit_controlled_sales_invoice(
             "submits_sales_invoice": 1,
             "creates_payment_entry": 0,
             "creates_gl_entries": 1,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     result = _sales_invoice_submit_context(order)
@@ -1523,7 +1525,7 @@ def _delivery_execution_context(order) -> dict[str, Any]:
         "uses_delivery_management": 1,
         "creates_payment_entry": 0,
         "creates_gl_entries": 0,
-        "creates_stock_entries": 0,
+        "creates_stock_entries": cint(managed(order)),
         "submits_sales_invoice": 0,
     }
 
@@ -1565,7 +1567,7 @@ def sync_controlled_delivery_execution(
                 "notes": _clean_text(notes, 1000),
                 "creates_payment_entry": 0,
                 "creates_gl_entries": 0,
-                "creates_stock_entries": 0,
+                "creates_stock_entries": cint(managed(order)),
             },
         )
         return _delivery_execution_context(order)
@@ -1631,7 +1633,7 @@ def sync_controlled_delivery_execution(
             "notes": _clean_text(notes, 1000),
             "creates_payment_entry": 0,
             "creates_gl_entries": 0,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     result = _delivery_execution_context(order)
@@ -1694,7 +1696,7 @@ def verify_delivery_completion_readiness(
             "notes": _clean_text(notes, 1000),
             "creates_payment_entry": 0,
             "creates_gl_entries": 0,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     return _delivery_execution_context(order)
@@ -1753,7 +1755,7 @@ def complete_controlled_home_delivery(
             "notes": _clean_text(notes, 1000),
             "creates_payment_entry": 0,
             "creates_gl_entries": 0,
-            "creates_stock_entries": 0,
+            "creates_stock_entries": cint(managed(order)),
         },
     )
     result = _delivery_execution_context(order)

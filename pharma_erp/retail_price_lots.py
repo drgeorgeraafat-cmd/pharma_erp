@@ -608,6 +608,8 @@ def get_available_retail_lots(item_code: str, warehouse: str, *, for_update=Fals
     for row in rows:
         row.source_type = "retail_lot"
         row.customer_price = flt(row.retail_price)
+        from pharma_erp.online_stock import held_qty
+        row.available_qty = max(0, flt(flt(row.available_qty) - held_qty(item_code, warehouse, retail_price_lot=row.name, for_update=for_update), 6))
         row.qty = flt(row.available_qty, 6)
         row.label = row.name
     return rows
@@ -814,6 +816,9 @@ def before_submit_sales_invoice_lots(doc, method=None):
             )
 
         submitted_price = flt(row.get("price_list_rate") or row.get("rate"))
+        from pharma_erp.online_stock import managed, managed_return
+        if managed(doc) or managed_return(doc):
+            submitted_price /= flt(row.get("conversion_factor") or 1)
         if submitted_price and abs(submitted_price - flt(lot.retail_price)) > 0.0001:
             frappe.throw(
                 _(

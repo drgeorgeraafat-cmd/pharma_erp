@@ -212,7 +212,9 @@ def _official_qty(item_code: str, warehouse: str, batch_no: str, location_mode: 
 
 def _location_qty(item_code: str, warehouse: str, location: str, batch_no: str, location_mode: str) -> float:
     effective_batch = batch_no if location_mode == "batch_specific" else None
-    return flt(get_allocated_qty(item_code, warehouse, effective_batch, location), 6)
+    from pharma_erp.online_stock import held_qty
+    physical = flt(get_allocated_qty(item_code, warehouse, effective_batch, location), 6)
+    return max(0, flt(physical - held_qty(item_code, warehouse, location=location, batch_no=effective_batch), 6))
 
 
 def _allocated_qty(item_code: str, warehouse: str, batch_no: str, location_mode: str) -> float:
