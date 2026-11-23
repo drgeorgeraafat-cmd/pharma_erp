@@ -2649,11 +2649,20 @@ def get_customer_purchased_items(customer, days=0, limit=200):
 
 
 @frappe.whitelist()
-def get_item_movement(item_code, warehouse="", limit=20, offset=0):
+def get_item_movement(item_code, warehouse="", limit=20, offset=0, pos_branch=None):
     if not item_code:
         return None
     limit = _safe_limit(limit, 20, 100)
     offset = max(0, cint(offset))
+    availability = None
+    if pos_branch and not offset:
+        from pharma_erp.pharma_erp.unified_stock_availability import get_unified_stock_availability
+
+        context = _canonical_pos_context(branch=pos_branch, submitted_warehouse=warehouse)
+        availability = get_unified_stock_availability(
+            item_code=item_code, branch=context.branch, operational_role="POS",
+            warehouse=context.warehouse, include_open_orders=True,
+        )["quantities"]
     item = _item_context(item_code, warehouse or None)
 
     warehouses = frappe.get_all(
@@ -2729,6 +2738,7 @@ def get_item_movement(item_code, warehouse="", limit=20, offset=0):
     return {
         "item": item,
         "warehouses": warehouses,
+        "availability": availability,
         "batches": batches,
         "movements": movements,
         "offset": offset,

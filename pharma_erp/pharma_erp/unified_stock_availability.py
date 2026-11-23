@@ -269,6 +269,9 @@ def _active_sre_rows(item_code: str, warehouse: str) -> list[frappe._dict]:
             "reserved_qty",
             "delivered_qty",
             "reservation_based_on",
+            "voucher_type",
+            "voucher_no",
+            "voucher_detail_no",
         ],
         order_by="name asc",
     )
@@ -521,6 +524,8 @@ def get_unified_stock_availability(
     source_name: str = "",
     as_of_date=None,
     enforce_permissions: bool = True,
+    include_open_orders: bool = False,
+    reservation_owner_line=None,
 ) -> dict[str, Any]:
     """Return the approved Step2A metrics without changing persistent state."""
 
@@ -555,6 +560,13 @@ def get_unified_stock_availability(
 
     sre_rows = _active_sre_rows(item_code, context.warehouse)
     item_reserved_qty = normalized_qty(sum(_remaining_reservation(row) for row in sre_rows))
+    commitments = {}
+    charged = item_reserved_qty
+    if include_open_orders:
+        from pharma_erp.pharma_erp.sales_commitments import warehouse_commitments
+
+        commitments = warehouse_commitments(item_code, context.warehouse, sre_rows, reservation_owner_line)
+        charged = commitments["charged_qty"]
     batches = []
     if cint(item.has_batch_no):
         batches = _batch_rows(
@@ -633,7 +645,7 @@ def get_unified_stock_availability(
     metrics = compute_availability_metrics(
         item_sellable_qty=item_sellable_qty,
         source_sellable_qty=source_sellable_qty,
-        item_reserved_qty=item_reserved_qty,
+        item_reserved_qty=charged,
         source_reserved_qty=source_reserved_qty,
         safety_floor=safety.effective_safety_floor,
         approved_unissued_transfer_qty=transfer.qty,
@@ -665,6 +677,7 @@ def get_unified_stock_availability(
             "blocked_qty": blocked_qty,
             "item_reserved_qty": item_reserved_qty,
             "source_reserved_qty": source_reserved_qty,
+            **commitments,
             "item_safety_stock": safety.item_safety_stock,
             "warehouse_reorder_level": safety.warehouse_reorder_level,
             "safety_floor": safety.effective_safety_floor,

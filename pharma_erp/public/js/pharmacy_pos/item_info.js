@@ -33,23 +33,17 @@ window.ItemInfoManager = {
 
     render(data) {
         const item = data.item || {};
-        // PHARMA SELLABLE STOCK V0.2.1
-        // Available stock must come from the configured sales warehouse only.
-        // Quarantine, expired-drug and returns-with-supplier warehouses are
-        // company stock, but they are not sellable stock.
-        const salesWarehouse = PharmacyPOS.state.settings.default_warehouse || "";
-        const salesWarehouseRow = (data.warehouses || []).find(row => row.warehouse === salesWarehouse);
-        const available = salesWarehouseRow
-            ? Math.max(0, flt(salesWarehouseRow.actual_qty || 0) - flt(salesWarehouseRow.reserved_qty || 0))
-            : Math.max(0, flt(item.actual_qty || 0));
+        const quantities = data.availability;
+        const displayQty = value => value == null ? "—" : flt(value, 6);
         this.drawer.innerHTML = `
             <div class="drawer-header">
                 <div><h3>${frappe.utils.escape_html(item.item_name || item.item_code || item.name)}</h3><small>${frappe.utils.escape_html(item.item_code || item.name || "")}</small></div>
                 <button id="close-item-drawer" class="drawer-close">×</button>
             </div>
             <div class="drawer-summary">
-                <div><span>Current Stock</span><strong>${flt(item.actual_qty || 0, 2)}</strong></div>
-                <div><span>Available</span><strong>${flt(available, 2)}</strong></div>
+                <div><span>Current Stock</span><strong>${displayQty(quantities?.physical_qty ?? item.actual_qty)}</strong></div>
+                <div><span>Committed</span><strong>${displayQty(quantities?.committed_qty)}</strong></div>
+                <div><span>Available</span><strong>${displayQty(quantities?.available_to_promise)}</strong></div>
                 <div><span>Last Purchase Rate</span><strong>${format_currency(data.last_purchase_rate || 0)}</strong></div>
                 <div><span>Last Sales Rate</span><strong>${format_currency(data.last_sales_rate || 0)}</strong></div>
             </div>

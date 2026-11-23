@@ -55,7 +55,7 @@ window.PharmacyAPI = {
         return this.call("pharma_erp.pharma_erp.page.pharmacy_pos.api.get_customer_purchased_items", { customer, days, limit });
     },
     getItemMovement(item_code, warehouse = "", limit = 20, offset = 0) {
-        return this.call("pharma_erp.pharma_erp.page.pharmacy_pos.api.get_item_movement", { item_code, warehouse, limit, offset });
+        return this.call("pharma_erp.pharma_erp.page.pharmacy_pos.api.get_item_movement", { item_code, warehouse, limit, offset, pos_branch: PharmacyPOS.state.settings.branch });
     },
     getPaymentModes(company = "") {
         return this.call("pharma_erp.pharma_erp.page.pharmacy_pos.api.get_payment_modes", { company });

@@ -97,7 +97,7 @@ def context_for(order):
 def availability(order,item,*,source_type='stock',source_name=''):
     from pharma_erp.pharma_erp.unified_stock_availability import get_unified_stock_availability
     ctx=context_for(order)
-    return get_unified_stock_availability(item_code=item,branch=ctx['branch'],operational_role=ctx['role'],warehouse=ctx['warehouse'],source_type=source_type,source_name=source_name,enforce_permissions=False)
+    return get_unified_stock_availability(item_code=item,branch=ctx['branch'],operational_role=ctx['role'],warehouse=ctx['warehouse'],source_type=source_type,source_name=source_name,enforce_permissions=False,include_open_orders=True)
 
 def assert_review_qty(order,item_code,amount,uom):
     if not managed(order):return
@@ -342,7 +342,7 @@ def validate_invoice(order,doc,*,final=False):
             required[row.item_code]+=flt(row.stock_qty)
         for code,amount in required.items():
             current=availability(order,code);q=current['quantities']
-            ceiling=owner_ceiling(saleable=q['item_sellable_qty'],total_reserved=q['item_reserved_qty'],own_reserved=amount,safety=q['safety_floor'],transfer=q['approved_unissued_transfer_qty'])
+            ceiling=owner_ceiling(saleable=q['item_sellable_qty'],total_reserved=q['committed_qty'],own_reserved=amount,safety=q['safety_floor'],transfer=q['approved_unissued_transfer_qty'])
             if current['blockers'] or qty(amount)>ceiling:frappe.throw(_('Safety stock or other stock commitments changed before issue.'))
 
 def generic_before_submit(doc,method=None):

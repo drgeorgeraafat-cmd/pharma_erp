@@ -307,6 +307,8 @@ def validate_before_submit_standard_reservation(doc, method=None):
         warehouse=context.warehouse,
         source_type="stock",
         enforce_permissions=False,
+        include_open_orders=True,
+        reservation_owner_line=(doc.voucher_no, doc.voucher_detail_no),
     )
     if not availability["states"]["reservation_enabled"]:
         frappe.throw(_("Step2A canonical context is not enabled for reservation."))
