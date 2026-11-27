@@ -262,8 +262,31 @@ def _sql_conditions(
         params["branch"] = branch
 
     if from_date and to_date and date_field:
-        conditions.append(f"`{alias}`.`{date_field}` between %(from_date)s and %(to_date)s")
-        params.update({"from_date": from_date, "to_date": to_date})
+        field_meta = (
+            meta.get_field(date_field)
+            if meta and date_field not in ("creation", "modified")
+            else None
+        )
+        is_datetime = (
+            date_field in ("creation", "modified")
+            or getattr(field_meta, "fieldtype", None) == "Datetime"
+        )
+
+        if is_datetime:
+            from datetime import date, timedelta
+
+            exclusive_end = (
+                date.fromisoformat(str(to_date)) + timedelta(days=1)
+            ).isoformat()
+            conditions.append(f"`{alias}`.`{date_field}` >= %(from_date)s")
+            conditions.append(f"`{alias}`.`{date_field}` < %(to_date_exclusive)s")
+            params.update({
+                "from_date": from_date,
+                "to_date_exclusive": exclusive_end,
+            })
+        else:
+            conditions.append(f"`{alias}`.`{date_field}` between %(from_date)s and %(to_date)s")
+            params.update({"from_date": from_date, "to_date": to_date})
 
     if docstatus is not None and meta and meta.has_field("docstatus"):
         conditions.append(f"`{alias}`.`docstatus` = %(docstatus)s")
