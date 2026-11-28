@@ -557,20 +557,20 @@ class SupplierRunningAccountPage {
 
         const header = `
             <thead><tr>
-                <th>${__("Notes")}</th>
-                <th>${__("Next Action")}</th>
-                <th>${__("Supplier Claim")}</th>
-                <th>${__("Return Case")}</th>
-                <th>${__("Status")}</th>
-                <th>${__("صافي المورد / Net Supplier Balance")}</th>
-                <th>${__("Credit")}</th>
-                <th>${__("Debit")}</th>
-                <th>${__("Outstanding")}</th>
-                <th>${__("Settlement Classification")}</th>
-                <th>${__("Supplier Invoice No")}</th>
-                <th>${__("Document")}</th>
-                <th>${__("Type")}</th>
                 <th>${__("Date")}</th>
+                <th>${__("Type")}</th>
+                <th>${__("Document")}</th>
+                <th>${__("Supplier Invoice No")}</th>
+                <th>${__("Settlement Classification")}</th>
+                <th>${__("Outstanding")}</th>
+                <th>${__("Debit")}</th>
+                <th>${__("Credit")}</th>
+                <th>${__("صافي المورد / Net Supplier Balance")}</th>
+                <th>${__("Status")}</th>
+                <th>${__("Return Case")}</th>
+                <th>${__("Supplier Claim")}</th>
+                <th>${__("Next Action")}</th>
+                <th>${__("Notes")}</th>
             </tr></thead>`;
 
         const body = displayRows.map(row => this.renderRow(row)).join("");
