@@ -4569,6 +4569,10 @@ def create_sales_return(data):
             return_doc.cost_center = cost_center
         _set_if_field(return_doc, "custom_order_type", "Walk In")
 
+        product_return_amount = 0.0
+        return_fee_amount = 0.0
+        return_fee_count = 0
+
         for selected in selections:
             selected = frappe._dict(selected)
             item_code = selected.get("item_code")
@@ -4587,6 +4591,39 @@ def create_sales_return(data):
             rate = flt(selected.get("rate") or default_rate)
             if abs(rate - default_rate) > 0.009 and not _user_is_manager():
                 frappe.throw(_("Manager permission is required to change the rate for a return without invoice."))
+            if rate < 0:
+                frappe.throw(_("Enter a non-negative return rate."))
+
+            is_return_fee = item_code == "Return-Fee"
+            fee_income_account = ""
+
+            if is_return_fee:
+                return_fee_count += 1
+                if return_fee_count > 1:
+                    frappe.throw(_("Return-Fee may only appear once."))
+                if cint(frappe.db.get_value("Item", item_code, "is_stock_item")):
+                    frappe.throw(_("Return-Fee must be a non-stock item."))
+                if abs(box_qty - 1) > 0.000001 or unit_qty:
+                    frappe.throw(_("Return-Fee must have a quantity of one box."))
+                if rate <= 0:
+                    frappe.throw(_("Return-Fee amount must be positive."))
+
+                fee_income_account = frappe.db.get_value(
+                    "Item Default",
+                    {"parent": item_code, "company": company},
+                    "income_account",
+                ) or ""
+                if not fee_income_account:
+                    frappe.throw(_("Return-Fee income account is not configured."))
+
+                return_fee_amount = flt(return_fee_amount + rate, 2)
+                signed_rate = -rate
+            else:
+                product_return_amount = flt(
+                    product_return_amount + qty * rate, 2
+                )
+                signed_rate = rate
+
             batch_no = selected.get("batch_no") or ""
             if cint(item.has_batch_no):
                 if not batch_no or not frappe.db.exists("Batch", {"name": batch_no, "item": item_code}):
@@ -4595,8 +4632,12 @@ def create_sales_return(data):
             row = return_doc.append("items", {})
             row.item_code = item_code
             row.qty = -qty
-            row.rate = rate
-            row.price_list_rate = default_rate or rate
+            row.rate = signed_rate
+            row.price_list_rate = (
+                signed_rate if is_return_fee else (default_rate or rate)
+            )
+            if is_return_fee:
+                row.income_account = fee_income_account
             row.warehouse = warehouse
             row.batch_no = batch_no
             if cost_center and _has_field("Sales Invoice Item", "cost_center"):
@@ -4609,6 +4650,10 @@ def create_sales_return(data):
                 row.custom_pack_size = pack_size
         if not return_doc.items:
             frappe.throw(_("No valid return items were selected."))
+        if product_return_amount <= 0:
+            frappe.throw(_("A product with a positive return value is required."))
+        if return_fee_amount >= product_return_amount - 0.005:
+            frappe.throw(_("Return-Fee must be less than the returned products value."))
     else:
         frappe.throw(_("Invalid return mode."))
 
@@ -4645,6 +4690,15 @@ def create_sales_return(data):
     if _has_field("Sales Invoice", "update_outstanding_for_self"):
         return_doc.update_outstanding_for_self = 1 if keep_as_credit else 0
 
+    if mode == "without_invoice":
+        if keep_as_credit and refund_payments:
+            frappe.throw(_("Customer Credit cannot be combined with refund payments."))
+        if not keep_as_credit:
+            if not refund_payments:
+                frappe.throw(_("A refund payment method is required."))
+            if any(flt(p.get("amount")) <= 0 for p in refund_payments):
+                frappe.throw(_("Refund payment amounts must be positive."))
+
     return_doc.set("payments", [])
     if refund_payments and not keep_as_credit:
         if mode == "without_invoice" and not _user_is_manager():
@@ -4668,6 +4722,23 @@ def create_sales_return(data):
 
     try:
         return_doc.insert()
+
+        if mode == "without_invoice":
+            # ERPNext's calculated total is authoritative, including taxes
+            # and rounding. Check payment before submitting the Credit Note.
+            expected_refund = -flt(return_doc.grand_total, 2)
+            if expected_refund <= 0:
+                frappe.throw(_("Return refund total must be positive."))
+
+            if not keep_as_credit:
+                entered_refund = flt(
+                    sum(flt(p.get("amount")) for p in refund_payments), 2
+                )
+                if abs(entered_refund - expected_refund) > 0.01:
+                    frappe.throw(
+                        _("Refund payments must equal the calculated return amount.")
+                    )
+
         if cint(data.get("submit", 1)):
             return_doc.submit()
 

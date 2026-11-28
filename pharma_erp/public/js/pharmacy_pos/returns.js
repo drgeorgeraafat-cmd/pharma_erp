@@ -187,6 +187,53 @@ window.ReturnsManager = {
         holder.innerHTML = `<table class="table table-bordered compact-table"><thead><tr><th>Item</th><th>Batch</th><th>Boxes</th><th>Units</th><th>Rate</th><th></th></tr></thead><tbody>${dialog.__manualItems.map((item, index) => `<tr data-index="${index}"><td>${frappe.utils.escape_html(item.item_name)}<small>${frappe.utils.escape_html(item.item_code)}</small></td><td><select class="manual-batch form-control" ${item.has_batch_no ? "" : "disabled"}><option value="">${item.has_batch_no ? "Select batch" : "N/A"}</option>${(item.batches || []).map(batch => `<option value="${frappe.utils.escape_html(batch.name)}" ${batch.name === item.batch_no ? "selected" : ""}>${frappe.utils.escape_html(batch.name)}${batch.expiry_date ? ` - ${frappe.utils.escape_html(batch.expiry_date)}` : ""}</option>`).join("")}</select></td><td><input class="manual-boxes form-control" type="number" min="0" step="1" value="${item.box_qty}"></td><td><input class="manual-units form-control" type="number" min="0" step="1" value="${item.unit_qty}" ${item.box_only ? "disabled" : ""}></td><td><input class="manual-rate form-control" type="number" min="0" step="0.01" value="${item.rate}"></td><td><button class="btn btn-danger btn-sm remove-manual-item">×</button></td></tr>`).join("")}</tbody></table>`;
         holder.querySelectorAll("tr[data-index]").forEach(tr => {
             const item = dialog.__manualItems[cint(tr.dataset.index)];
+
+            // Return-Fee is a retained service fee, not returned stock.
+            // Keep the service quantity fixed at one.
+            if (item.item_code === "Return-Fee") {
+                item.box_qty = 1;
+                item.unit_qty = 0;
+
+                const boxesInput = tr.querySelector(".manual-boxes");
+                const unitsInput = tr.querySelector(".manual-units");
+                const rateInput = tr.querySelector(".manual-rate");
+
+                if (boxesInput) {
+                    boxesInput.value = "1";
+                    boxesInput.disabled = true;
+                    boxesInput.setAttribute(
+                        "title",
+                        __("Return-Fee quantity is fixed at one")
+                    );
+                }
+
+                if (unitsInput) {
+                    unitsInput.value = "0";
+                    unitsInput.disabled = true;
+                }
+
+                if (rateInput) {
+                    rateInput.setAttribute(
+                        "aria-label",
+                        __("Return fee amount")
+                    );
+                    rateInput.setAttribute(
+                        "title",
+                        __("Enter the fee deducted from the refund")
+                    );
+                }
+
+                const itemCell = tr.querySelector("td");
+                if (itemCell) {
+                    const hint = document.createElement("small");
+                    hint.className = "text-muted";
+                    hint.style.display = "block";
+                    hint.textContent = __(
+                        "Deducted from refund. Enter fee under Rate."
+                    );
+                    itemCell.appendChild(hint);
+                }
+            }
             tr.querySelector(".manual-batch")?.addEventListener("change", e => item.batch_no = e.target.value);
             tr.querySelector(".manual-boxes")?.addEventListener("input", e => { item.box_qty = flt(e.target.value); this.updateReturnTotal(dialog); });
             tr.querySelector(".manual-units")?.addEventListener("input", e => { item.unit_qty = flt(e.target.value); this.updateReturnTotal(dialog); });
@@ -280,7 +327,11 @@ window.ReturnsManager = {
                 total += qty * flt(source.rate || 0);
             });
         } else {
-            total = (dialog.__manualItems || []).reduce((sum, item) => sum + (flt(item.box_qty) + flt(item.unit_qty) / (flt(item.pack_size) || 1)) * flt(item.rate), 0);
+            total = (dialog.__manualItems || []).reduce((sum, item) => {
+                const qty = flt(item.box_qty) + flt(item.unit_qty) / (flt(item.pack_size) || 1);
+                const value = qty * flt(item.rate);
+                return sum + (item.item_code === "Return-Fee" ? -value : value);
+            }, 0);
         }
         root.querySelectorAll(".estimated-return-total").forEach(el => el.textContent = format_currency(total));
     },
@@ -306,6 +357,20 @@ window.ReturnsManager = {
             if (!reason) frappe.throw(__("Return reason is required."));
             items = (dialog.__manualItems || []).map(item => ({ ...item, qty: flt(flt(item.box_qty) + flt(item.unit_qty) / (flt(item.pack_size) || 1), 6) })).filter(row => row.qty > 0);
             if (!items.length) frappe.throw(__("Add at least one return item."));
+            const products = items.filter(item => item.item_code !== "Return-Fee");
+            const fees = items.filter(item => item.item_code === "Return-Fee");
+            if (!products.length) frappe.throw(__("Return-Fee cannot be returned without a product."));
+            if (fees.length > 1 || fees.some(item => flt(item.rate) <= 0 || Math.abs(flt(item.qty) - 1) > 0.000001)) {
+                frappe.throw(__("Return-Fee requires exactly one unit with a positive fee amount."));
+            }
+            if (products.some(item => flt(item.rate) < 0)) {
+                frappe.throw(__("Returned product rates cannot be negative."));
+            }
+            const productAmount = products.reduce((sum, item) => sum + flt(item.qty) * flt(item.rate), 0);
+            const feeAmount = fees.reduce((sum, item) => sum + flt(item.qty) * flt(item.rate), 0);
+            if (productAmount <= 0 || feeAmount >= productAmount - 0.005) {
+                frappe.throw(__("Return-Fee must be less than the returned products value."));
+            }
             dialog.__manualReason = reason;
         }
         if (!items.length) frappe.throw(__("Enter a return quantity for at least one item."));
