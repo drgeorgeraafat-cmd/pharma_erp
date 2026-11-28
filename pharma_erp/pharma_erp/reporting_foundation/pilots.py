@@ -816,6 +816,39 @@ def _shift_doc_fallback(shift_name: str) -> tuple[dict[str, Any], dict[str, str]
     return values, sources
 
 
+def _shift_control_status(
+    status: str,
+    docstatus: int,
+    difference: float | None,
+    cash_complete: bool,
+) -> tuple[str, str]:
+    """Classify operational closure separately from cash reconciliation."""
+    document_state = {
+        0: "Draft",
+        1: "Submitted",
+        2: "Cancelled",
+    }.get(docstatus, "Unknown")
+
+    operational = f"{status or 'Unknown'} / {document_state}"
+
+    if docstatus == 2:
+        return "Cancelled", "Cancelled"
+
+    if status == "Open" and docstatus == 0:
+        return operational, "Pending Closure"
+
+    if status != "Closed" or docstatus != 1:
+        return operational, "Review Required"
+
+    if not cash_complete or difference is None:
+        return operational, "Incomplete Mapping"
+
+    if abs(flt(difference)) <= 0.005:
+        return operational, "Control Balanced"
+
+    return operational, "Review Required"
+
+
 def canonical_shift_snapshot(shift_name: str) -> dict[str, Any]:
     """Return a historical, read-only shift snapshot.
 
@@ -885,18 +918,25 @@ def canonical_shift_snapshot(shift_name: str) -> dict[str, Any]:
         values["cash_difference"] = flt(counted) - flt(expected)
         sources["cash_difference"] = "Derived: Counted Cash - Expected Cash"
 
-    difference = values.get("cash_difference")
-    if difference is None:
-        reconciliation = "Incomplete Mapping"
-    elif abs(flt(difference)) <= 0.005:
-        reconciliation = "Control Balanced"
-    else:
-        reconciliation = "Review Required"
+    # Check raw fields before interpreting a missing currency as zero.
+    cash_complete = all(
+        shift_doc.get(name) is not None
+        and str(shift_doc.get(name)).strip() != ""
+        for name in ("expected_cash", "actual_cash", "difference")
+    )
+
+    operational, reconciliation = _shift_control_status(
+        status=str(shift_doc.get("status") or "").strip(),
+        docstatus=int(shift_doc.get("docstatus") or 0),
+        difference=values.get("cash_difference"),
+        cash_complete=cash_complete,
+    )
 
     return {
         "shift": shift_name,
         "metrics": values,
         "sources": sources,
+        "operational_status": operational,
         "reconciliation_status": reconciliation,
         "driver_summary_count": len(driver_rows),
         "driver_summary_error": driver_error,
@@ -937,6 +977,15 @@ def _shift_runner(context) -> RunnerResult:
         )
     rows.append(
         {
+            "metric": "Operational Status",
+            "classification": "Operational Control",
+            "value": None,
+            "status": snapshot["operational_status"],
+            "source": "Pharmacy Shift Closing.status / docstatus",
+        }
+    )
+    rows.append(
+        {
             "metric": "Reconciliation Status",
             "classification": "Control",
             "value": None,
@@ -949,6 +998,7 @@ def _shift_runner(context) -> RunnerResult:
         total_rows=len(rows),
         summary={
             **snapshot["metrics"],
+            "operational_status": snapshot["operational_status"],
             "reconciliation_status": snapshot["reconciliation_status"],
             "shift": shift_name,
         },
@@ -1279,10 +1329,20 @@ def shift_report(filters=None):
         ("cash_difference", _("Difference")),
     ]:
         if s.get(key) is not None:
-            indicator = "Green" if key == "cash_difference" and abs(flt(s[key])) <= 0.005 else "Blue"
+            indicator = (
+                "Green"
+                if key == "cash_difference"
+                and s.get("reconciliation_status") == "Control Balanced"
+                else "Blue"
+            )
             summary.append({**_currency(s[key], currency), "label": label, "indicator": indicator})
-    message = _("Shift {0} — reconciliation: {1}. Unmapped values are explicitly shown as Not Attributable.").format(
-        s.get("shift"), s.get("reconciliation_status")
+    message = _(
+        "Shift {0} — operational: {1}; reconciliation: {2}. "
+        "Unmapped values are explicitly shown as Not Attributable."
+    ).format(
+        s.get("shift"),
+        s.get("operational_status"),
+        s.get("reconciliation_status"),
     )
     return columns, list(result.rows), message, None, summary
 
