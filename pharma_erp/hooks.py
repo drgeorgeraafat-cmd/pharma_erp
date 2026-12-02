@@ -722,3 +722,20 @@ for _os_dt, _os_events in _online_stock_events.items():
     for _os_event, _os_handler in _os_events.items():
         _step2b_merge_hook(doc_events.setdefault(_os_dt, {}), _os_event, "pharma_erp.online_stock." + _os_handler)
 # END ONLINE STOCK AND LOCATION FULFILMENT R1
+
+# Delivery custody is enforced after REST authentication and before RPC dispatch.
+_delivery_custody = "pharma_erp.pharma_erp.delivery_custody."
+override_doctype_class = {
+    "Sales Invoice": "pharma_erp.pharma_erp.delivery_custody_access.CustodySalesInvoice",
+    "Delivery Trip": "pharma_erp.pharma_erp.delivery_custody_access.CustodyDeliveryTrip",
+    "File": "pharma_erp.pharma_erp.delivery_custody_access.CustodyFile",
+}
+auth_hooks = ["pharma_erp.pharma_erp.delivery_custody_access.authorize_driver_request"]
+for _custody_event, _custody_handler in {
+    "before_validate": "guard_invoice_membership",
+    "before_update_after_submit": "guard_invoice_membership",
+    "on_submit": "on_invoice_submit",
+    "on_update_after_submit": "on_invoice_reassignment",
+    "before_cancel": "before_invoice_cancel",
+}.items():
+    _step2b_merge_hook(doc_events["Sales Invoice"], _custody_event, _delivery_custody + _custody_handler)

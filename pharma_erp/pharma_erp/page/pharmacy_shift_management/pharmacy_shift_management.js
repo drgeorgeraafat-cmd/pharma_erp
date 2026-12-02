@@ -748,16 +748,9 @@ class PharmacyShiftManagementV24 {
             return;
         }
 
-        const rows = allRows.filter((row) => {
-            if (cint(row.final_submitted)) return false;
-            if (!cint(row.can_receive_handover)) return false;
-            const remaining = flt(row.remaining_amount);
-            const activeOrders = row.active_orders || [];
-            return (
-                remaining > 0.01 ||
-                (flt(row.expected_amount) > 0.01 && activeOrders.length === 0)
-            );
-        });
+        const rows = allRows.filter((row) =>
+            cint(row.can_receive_handover) && (flt(row.remaining_amount) > 0.01 || cint(row.can_finalize))
+        );
 
         if (!rows.length) {
             const operationalRows = allRows.filter((row) =>
@@ -787,6 +780,8 @@ class PharmacyShiftManagementV24 {
                 ? selectedDriver
                 : rows[0].delivery_boy;
 
+        const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+            (value) => value.toString(16).padStart(2, "0")).join("");
         let dialog;
         const getDriver = () =>
             rows.find(
@@ -934,7 +929,7 @@ class PharmacyShiftManagementV24 {
                         <div class="alert alert-info">
                             • التسليم الجزئي يترك الباقي مع الطيار ويمكنه مواصلة العمل.<br>
                             • التقفيل النهائي يحول أي فرق ناقص إلى Driver Shortage تلقائيًا.<br>
-                            • لا يمكن إغلاق الوردية قبل التقفيل النهائي لكل طيار لديه متحصلات.
+                            • يجب اعتماد إغلاق العهدة حتى مع عدم وجود متحصلات نقدية.
                         </div>
                     `,
                 },
@@ -962,6 +957,8 @@ class PharmacyShiftManagementV24 {
                     args: {
                         shift_name: this.data.shift.name,
                         delivery_boy: values.delivery_boy,
+                        settlement_name: getDriver().settlement,
+                        request_id: requestId,
                         handover_type: values.handover_type,
                         amount: values.amount,
                         notes: values.notes || "",

@@ -1,4 +1,5 @@
 import json
+import re
 
 import frappe
 from frappe import _
@@ -8,6 +9,10 @@ from erpnext.accounts.party import get_party_account
 
 from pharma_erp.pharma_erp.branch_operational_integration import (
     resolve_operational_branch,
+)
+from pharma_erp.pharma_erp.delivery_custody import (
+    OUTSIDE, assert_cycle_membership, custody_write,
+    cycle_invoices, is_open_cycle, lock_shift, open_cycle, physical_order,
 )
 from pharma_erp.pharma_erp.delivery_return_workflow import (
     DRIVER_OUT,
@@ -214,11 +219,13 @@ def _under_review_shift_rows(company=None, branch=None):
 def _get_shift(
     shift_name=None,
     require_active=False,
+    *, for_update=False,
 ):
     if shift_name:
         doc = frappe.get_doc(
             "Pharmacy Shift Closing",
             shift_name,
+            for_update=for_update,
         )
     else:
         row = _current_open_shift()
@@ -449,12 +456,26 @@ def _effective_delivery_shift(row):
     ).strip()
 
 
-def _all_delivery_cash_rows(delivery_boy=None):
+def _all_delivery_cash_rows(delivery_boy=None, *, invoice_names=None, payment_entries=None,
+                            for_update=False):
     """Return all confirmed driver cash collections, regardless of shift.
 
     The shift that finally receives the money is determined by Delivery
     Handover allocations, not by the sales shift of the invoice.
     """
+    if (invoice_names is not None and not invoice_names) or (payment_entries is not None and not payment_entries):
+        return []
+    parameters = {"delivery_transit_account": DELIVERY_TRANSIT_ACCOUNT}
+    scope = ""
+    if invoice_names is not None:
+        scope = "AND si.name IN %(invoice_names)s"
+        parameters["invoice_names"] = tuple(invoice_names)
+    payment_scope = ""
+    if payment_entries is not None:
+        payment_scope = "AND pe.name IN %(payment_entries)s"
+        parameters["payment_entries"] = tuple(payment_entries)
+    row_lock = "FOR UPDATE" if for_update else ""
+
     invoice_meta = frappe.get_meta("Sales Invoice")
 
     order_type_expr = (
@@ -525,11 +546,13 @@ def _all_delivery_cash_rows(delivery_boy=None):
           AND sip.mode_of_payment = 'Cash'
           AND {order_type_expr} = 'Home Delivery'
           AND COALESCE(sip.account, '') = %(delivery_transit_account)s
+          {scope}
         ORDER BY si.creation ASC, sip.idx ASC
+        {row_lock}
         """,
-        {"delivery_transit_account": DELIVERY_TRANSIT_ACCOUNT},
+        parameters,
         as_dict=True,
-    )
+    ) if payment_entries is None else []
 
     pe_rows = frappe.db.sql(
         f"""
@@ -564,9 +587,12 @@ def _all_delivery_cash_rows(delivery_boy=None):
           AND pe.mode_of_payment = 'Cash'
           AND {order_type_expr} = 'Home Delivery'
           AND COALESCE(pe.paid_to, '') = %(delivery_transit_account)s
+          {scope}
+          {payment_scope}
         ORDER BY pe.creation ASC, pe.name ASC, per.idx ASC
+        {row_lock}
         """,
-        {"delivery_transit_account": DELIVERY_TRANSIT_ACCOUNT},
+        parameters,
         as_dict=True,
     )
 
@@ -597,7 +623,8 @@ def _all_delivery_cash_rows(delivery_boy=None):
     return rows
 
 
-def _submitted_handover_allocations(shift_name=None, delivery_boy=None):
+def _submitted_handover_allocations(shift_name=None, delivery_boy=None, *,
+                                    invoice_names=None, payment_entries=None, for_update=False):
     if not frappe.db.exists("DocType", "Delivery Handover Allocation"):
         return []
     if not _has_field("Delivery Handover", "custom_allocations"):
@@ -613,6 +640,18 @@ def _submitted_handover_allocations(shift_name=None, delivery_boy=None):
     if delivery_boy:
         conditions.append("handover.delivery_boy = %(delivery_boy)s")
         values["delivery_boy"] = delivery_boy
+
+    if invoice_names is not None:
+        if not invoice_names:
+            return []
+        conditions.append("allocation.sales_invoice IN %(invoice_names)s")
+        values["invoice_names"] = tuple(invoice_names)
+    if payment_entries is not None:
+        if not payment_entries:
+            return []
+        conditions.append("allocation.payment_entry IN %(payment_entries)s")
+        values["payment_entries"] = tuple(payment_entries)
+    row_lock = "FOR UPDATE" if for_update else ""
 
     return frappe.db.sql(
         f"""
@@ -634,6 +673,7 @@ def _submitted_handover_allocations(shift_name=None, delivery_boy=None):
             ON handover.name = allocation.parent
         WHERE {' AND '.join(conditions)}
         ORDER BY handover.creation ASC, allocation.idx ASC
+        {row_lock}
         """,
         values,
         as_dict=True,
@@ -766,14 +806,7 @@ def _allocation_payload(row, amount, allocation_type, collection_shift):
     }
 
 
-def _build_delivery_allocations(
-    delivery_boy,
-    cash_amount,
-    shortage_amount,
-    collection_shift,
-    branch,
-):
-    outstanding = _delivery_outstanding_rows(delivery_boy, branch=branch)
+def _build_delivery_allocations(outstanding, cash_amount, shortage_amount, collection_shift):
     allocations = []
 
     for allocation_type, requested in (
@@ -807,41 +840,50 @@ def _build_delivery_allocations(
     return allocations
 
 
+def _payment_collection_shift(references, sources, allocations):
+    """A header shift is truthful only when every reference is covered in the same shift."""
+    expected = {f"PE::{row.name}": abs(flt(row.allocated_amount)) for row in references
+                if abs(flt(row.allocated_amount)) > TOLERANCE}
+    eligible = {row.payment_source_key: _money(row.original_amount) for row in sources}
+    if not expected or expected.keys() != eligible.keys():
+        return ""
+    allocated = {}
+    shifts = set()
+    for row in allocations:
+        key = row.payment_source_key
+        allocated[key] = allocated.get(key, 0) + flt(row.amount)
+        shifts.add(row.collection_shift)
+    if ("" in shifts or None in shifts or len(shifts) != 1 or expected.keys() != allocated.keys()
+            or any(abs(expected[key] - eligible[key]) > TOLERANCE
+                   or abs(expected[key] - allocated[key]) > TOLERANCE for key in expected)):
+        return ""
+    return next(iter(shifts))
+
+
 def _refresh_payment_entry_collection_shifts(payment_entries):
-    if not _has_field("Payment Entry", COLLECTION_SHIFT_FIELD):
+    payment_entries = sorted({name for name in payment_entries if name})
+    if not payment_entries or not _has_field("Payment Entry", COLLECTION_SHIFT_FIELD):
         return
 
-    all_rows = _all_delivery_cash_rows()
-    totals = {}
-    for row in all_rows:
-        if row.payment_entry:
-            totals[row.payment_entry] = _money(
-                totals.get(row.payment_entry, 0) + row.original_amount
-            )
-
-    allocation_rows = _submitted_handover_allocations()
-    by_payment = {}
-    for row in allocation_rows:
-        if row.payment_entry:
-            by_payment.setdefault(row.payment_entry, []).append(row)
-
-    for payment_entry in set(payment_entries or []):
-        if not payment_entry or not frappe.db.exists("Payment Entry", payment_entry):
-            continue
-        rows = by_payment.get(payment_entry, [])
-        allocated = _money(sum(_money(row.amount) for row in rows))
-        total = _money(totals.get(payment_entry, 0))
-        shifts = {row.collection_shift for row in rows if row.collection_shift}
-        value = ""
-        if total > TOLERANCE and allocated >= total - TOLERANCE and len(shifts) == 1:
-            value = next(iter(shifts))
-        frappe.db.set_value(
-            "Payment Entry",
-            payment_entry,
-            COLLECTION_SHIFT_FIELD,
-            value,
-            update_modified=False,
+    # Lock and evaluate the whole payment; the posting being finalized may touch only one reference.
+    for payment_entry in payment_entries:
+        payment = frappe.db.get_value(
+            "Payment Entry", payment_entry, ["docstatus", COLLECTION_SHIFT_FIELD],
+            as_dict=True, for_update=True,
         )
+        if not payment or payment.docstatus != 1:
+            continue
+        references = frappe.db.get_values(
+            "Payment Entry Reference", {"parent": payment_entry, "parenttype": "Payment Entry"},
+            ["name", "allocated_amount"], as_dict=True, for_update=True,
+        )
+        sources = _all_delivery_cash_rows(payment_entries=[payment_entry], for_update=True)
+        allocations = _submitted_handover_allocations(payment_entries=[payment_entry], for_update=True)
+        value = _payment_collection_shift(references, sources, allocations)
+        if (payment.get(COLLECTION_SHIFT_FIELD) or "") != value:
+            frappe.db.set_value(
+                "Payment Entry", payment_entry, COLLECTION_SHIFT_FIELD, value, update_modified=False,
+            )
 
 
 def _sales_invoice_payment_rows(shift):
@@ -2229,6 +2271,12 @@ def _transfer_delivery_orders(old_shift, new_shift, invoice_names, reason=None):
             )
             continue
 
+        invoice = frappe.get_doc("Sales Invoice", invoice_name, for_update=True)
+        if (invoice.get("custom_delivery_boy") or invoice.get("custom_delivery_settlement")
+                or _effective_delivery_shift(invoice) != old_shift.name):
+            skipped.append({"invoice": invoice_name, "reason": "Order is assigned or its shift changed."})
+            continue
+
         original_delivery_shift = (
             row.get("custom_original_delivery_shift")
             or _effective_delivery_shift(row)
@@ -2340,33 +2388,6 @@ def _delivery_cash_rows(shift, delivery_boy=None):
         rows.append(row)
 
     return rows
-
-
-def _delivery_settlement_for_driver(
-    shift_name,
-    delivery_boy,
-):
-    rows = frappe.get_all(
-        "Delivery Settlement",
-        filters={
-            "shift_reference": shift_name,
-            "delivery_boy": delivery_boy,
-            "docstatus": ["!=", 2],
-        },
-        fields=[
-            "name",
-            "docstatus",
-            "settlement_status",
-            "total_expected",
-            "total_handed_over",
-            "remaining_with_driver",
-            "pilot_float",
-        ],
-        order_by="docstatus asc, creation desc",
-        limit_page_length=20,
-    )
-
-    return rows[0] if rows else None
 
 
 def _delivery_driver_summaries(shift):
@@ -2556,92 +2577,74 @@ def _delivery_driver_summaries(shift):
     return output
 
 
-def _ensure_delivery_settlement(shift, delivery_boy):
-    _shift, branch = require_attributed_shift(shift.name)
-    outstanding_rows = _delivery_outstanding_rows(
-        delivery_boy,
-        branch=branch,
+def _custody_cash_rows(settlement, *, for_update=False):
+    names = {row.invoice_number for row in settlement.invoices}
+    sources = _all_delivery_cash_rows(
+        settlement.delivery_boy, invoice_names=names, for_update=for_update,
     )
-    outstanding_amount = _money(
-        sum(_money(row.remaining_amount) for row in outstanding_rows)
-    )
+    allocated = {}
+    for allocation in _submitted_handover_allocations(invoice_names=names, for_update=for_update):
+        key = allocation.payment_source_key
+        allocated[key] = allocated.get(key, 0) + flt(allocation.amount)
+    for row in sources:
+        row.remaining_amount = max(0, _money(row.original_amount - allocated.get(row.payment_source_key, 0)))
+    return sources
 
-    current = _delivery_settlement_for_driver(shift.name, delivery_boy)
-    if current and current.docstatus == 1:
-        if outstanding_amount <= TOLERANCE:
-            frappe.throw(
-                _("Delivery Settlement {0} is already fully completed.").format(current.name)
-            )
-        current = None
 
-    if current:
-        doc = frappe.get_doc("Delivery Settlement", current.name)
-    else:
-        doc = frappe.new_doc("Delivery Settlement")
-        doc.delivery_boy = delivery_boy
-        doc.shift_reference = shift.name
-        doc.set(BRANCH_FIELD, branch)
-        doc.pilot_float = 0
-        doc.date = now_datetime()
-        doc.settlement_status = "Open"
-        if _has_field("Delivery Settlement", COLLECTION_SHIFT_FIELD):
-            doc.set(COLLECTION_SHIFT_FIELD, shift.name)
-
-    linked_handovers = frappe.get_all(
+def _custody_cash_summary(settlement, *, for_update=False):
+    sources = _custody_cash_rows(settlement, for_update=for_update)
+    remaining = _money(sum(row.remaining_amount for row in sources))
+    handovers = frappe.db.get_values(
         "Delivery Handover",
-        filters={
-            "delivery_settlement": doc.name if not doc.is_new() else "__new__",
-            "handover_method": "Cash",
-            "docstatus": 1,
-        },
-        fields=["amount"],
-        limit_page_length=5000,
-    ) if not doc.is_new() else []
-    handed_over = _money(sum(_money(row.amount) for row in linked_handovers))
+        filters={"delivery_settlement": settlement.name, "handover_method": "Cash", "docstatus": 1},
+        fieldname=["amount", "received_at"],
+        order_by="creation asc", as_dict=True, for_update=for_update,
+    )
+    received = _money(sum(flt(row.amount) for row in handovers))
+    invoices = cycle_invoices(settlement.name, for_update=for_update)
+    by_name = {row.name: row for row in invoices}
+    active = [row for row in invoices if row.custom_delivery_status not in FINAL_DELIVERY_STATUSES]
+    outside = [
+        row for row in invoices
+        if (physical_order(row, by_name).custom_driver_return_status in OUTSIDE
+            or (row.custom_delivery_status == "Delivered"
+                and physical_order(row, by_name).custom_driver_return_status != "Returned to Pharmacy"))
+    ]
+    return frappe._dict(
+        delivery_boy=settlement.delivery_boy,
+        employee_name=frappe.db.get_value("Employee", settlement.delivery_boy, "employee_name"),
+        settlement=settlement.name,
+        settlement_status=settlement.settlement_status,
+        expected_amount=_money(received + remaining),
+        handed_over_amount=received,
+        remaining_amount=remaining,
+        handover_count=len(handovers),
+        last_handover_at=handovers[-1].received_at if handovers else None,
+        active_orders=[dict(name=row.name, status=row.custom_delivery_status,
+                            delivery_shift=settlement.shift_reference) for row in active],
+        can_receive_handover=not outside,
+        outside_orders=[dict(name=row.name, status=row.custom_delivery_status) for row in outside],
+        final_submitted=False,
+        can_finalize=bool(invoices and not active and not outside),
+        cash_sources=sources,
+    )
 
-    linked_shortage = _money(
-        sum(
-            _money(row.shortage_amount)
-            for row in frappe.get_all(
-                "Driver Shortage",
-                filters={
-                    "delivery_settlement": doc.name if not doc.is_new() else "__new__",
-                    "docstatus": ["!=", 2],
-                },
-                fields=["shortage_amount"],
-                limit_page_length=5000,
-            )
-        )
-    ) if (not doc.is_new() and frappe.db.exists("DocType", "Driver Shortage")) else 0
 
-    expected = _money(outstanding_amount + handed_over + linked_shortage)
-    doc.set("invoices", [])
-    for row in outstanding_rows:
-        child = doc.append("invoices", {})
-        child.invoice_number = row.sales_invoice
-        child.customer_name = row.customer_name
-        child.amount = row.remaining_amount
-        child.mode_of_payment = "Cash"
-        child.collection_received_by = "Delivery Boy"
-        child.payment_entry = row.payment_entry
-        child.confirmed_collection_amount = row.remaining_amount
-        child.collection_status = "Confirmed"
-        child.collected_at = row.transaction_time
-
-    doc.total_expected = expected
-    doc.total_collected_by_driver = expected
-    doc.total_handed_over = handed_over
-    doc.remaining_with_driver = max(0, _money(expected - handed_over - linked_shortage))
-    doc.handover_count = len(linked_handovers)
-    if handed_over > TOLERANCE:
-        doc.settlement_status = "Partial Handover"
-
-    doc.flags.ignore_permissions = True
-    if doc.is_new():
-        doc.insert(ignore_permissions=True)
-    else:
-        doc.save(ignore_permissions=True)
-    return doc
+def _open_custody_summaries(shift):
+    names = frappe.get_all(
+        "Delivery Settlement",
+        filters={"shift_reference": shift.name, "branch": shift.branch, "docstatus": 0,
+                 "settlement_status": ["in", ["Open", "Partial Handover"]]},
+        pluck="name",
+    )
+    summaries = []
+    for name in names:
+        settlement = frappe.get_doc("Delivery Settlement", name)
+        if settlement.invoices:
+            summary = _custody_cash_summary(settlement)
+            del summary["cash_sources"]
+            summaries.append(summary)
+    return summaries
 
 
 def _ensure_driver_shortage(
@@ -2678,7 +2681,7 @@ def _ensure_driver_shortage(
     shortage = frappe.new_doc(
         "Driver Shortage"
     )
-    shortage.company = COMPANY
+    shortage.company = frappe.db.get_value("Pharmacy Shift Closing", settlement.shift_reference, "company")
     shortage.employee = settlement.delivery_boy
     shortage.shift_reference = settlement.shift_reference
     shortage.delivery_settlement = settlement.name
@@ -2738,244 +2741,152 @@ def _ensure_driver_shortage(
 @frappe.whitelist()
 def get_delivery_handover_summary(shift_name):
     frappe.only_for("System Manager")
-    shift = _get_shift(shift_name)
-    return _delivery_driver_summaries(shift)
+    return _open_custody_summaries(_get_shift(shift_name))
 
 
-@frappe.whitelist()
-def submit_delivery_handover(shift_name, delivery_boy, handover_type, amount, notes=None):
+@frappe.whitelist(methods=["POST"])
+def submit_delivery_handover(shift_name, delivery_boy, handover_type, amount, notes=None,
+                             settlement_name=None, request_id=None):
     frappe.only_for("System Manager")
-    shift = _get_shift(shift_name)
-    _shift, branch = require_attributed_shift(shift.name)
+    shift = lock_shift(shift_name, allow_review=True)
+    if (handover_type not in {"Partial Handover", "Final Settlement"}
+            or not settlement_name or not re.fullmatch(r"[a-f0-9]{32}", request_id or "")):
+        frappe.throw(_("Select a custody cycle and provide a valid handover request."))
 
-    if handover_type not in ("Partial Handover", "Final Settlement"):
-        frappe.throw(_("Invalid handover type."))
+    settlement = frappe.get_doc("Delivery Settlement", settlement_name, for_update=True)
+    if (settlement.shift_reference != shift.name or settlement.branch != shift.branch
+            or settlement.delivery_boy != delivery_boy):
+        frappe.throw(_("The delivery custody cycle does not match this shift, branch and driver."))
 
     amount = _money(amount)
-    notes = str(notes or "").strip()
-    requested_handover_type = handover_type
-    outside_orders = driver_outside_orders(delivery_boy)
-    if outside_orders:
-        order_list = ", ".join(row.name for row in outside_orders[:10])
-        frappe.throw(
-            _("لا يمكن استلام متحصلات الطيار قبل تسجيل رجوعه للصيدلية. الأوردرات المرتبطة بخروجه الحالي: {0}").format(
-                order_list
-            )
-        )
-    active_orders = _active_delivery_orders(shift, delivery_boy)
-    forced_partial = bool(handover_type == "Final Settlement" and active_orders)
-    if forced_partial:
-        handover_type = "Partial Handover"
-
-    summary = next(
-        (
-            row
-            for row in _delivery_driver_summaries(shift)
-            if row.delivery_boy == delivery_boy
-        ),
-        None,
+    notes = (notes or "").strip()
+    previous = frappe.db.get_value(
+        "Delivery Handover",
+        {"delivery_settlement": settlement.name, "reference_number": request_id},
+        ["name", "docstatus", "amount", "handover_type", "driver_shortage"], as_dict=True, for_update=True,
     )
-    if not summary or summary.expected_amount <= TOLERANCE:
-        frappe.throw(_("There are no confirmed cash collections for this driver."))
+    if previous:
+        if previous.docstatus != 1:
+            frappe.throw(_("This handover request already belongs to a non-submitted record."))
+        if _money(previous.amount) != amount or previous.handover_type != handover_type:
+            frappe.throw(_("This handover request was already used with different details."))
+        return _custody_handover_result(settlement, previous.name, handover_type, previous.driver_shortage)
+    if not is_open_cycle(settlement):
+        # An approval with no final handover may be prepaid or fully covered by partial receipts.
+        if (handover_type == "Final Settlement" and amount == 0
+                and _approved_without_final_handover(settlement)):
+            return _custody_handover_result(settlement, None, handover_type, None)
+        frappe.throw(_("This delivery custody cycle is already closed."))
+    current = open_cycle(shift, delivery_boy)
+    if not current or current.name != settlement.name:
+        frappe.throw(_("Select the current open delivery custody cycle."))
 
-    outstanding_rows = _delivery_outstanding_rows(
-        delivery_boy,
-        branch=branch,
-    )
-    remaining_before = _money(summary.remaining_amount)
-    if handover_type == "Partial Handover" and remaining_before <= TOLERANCE:
-        frappe.throw(_("There is no remaining cash to receive as a partial handover."))
-    if amount < 0:
-        frappe.throw(_("Amount cannot be negative."))
-    if amount - remaining_before > TOLERANCE:
-        frappe.throw(_("Collected amount cannot exceed the amount remaining with the driver."))
+    assert_cycle_membership(settlement, for_update=True, verify_rows=True)
+    summary = _custody_cash_summary(settlement, for_update=True)
+    members = {row.invoice_number for row in settlement.invoices}
+    if not members or not summary.can_receive_handover or driver_outside_orders(delivery_boy):
+        frappe.throw(_("The driver must return to the pharmacy before handover."))
+    if handover_type == "Final Settlement" and not summary.can_finalize:
+        frappe.throw(_("Finish the orders in this custody cycle before final approval."))
+    remaining = summary.remaining_amount
+    if amount < 0 or amount > remaining + TOLERANCE:
+        frappe.throw(_("Handover amount must be within the cash remaining in this cycle."))
     if handover_type == "Partial Handover" and amount <= TOLERANCE:
         frappe.throw(_("Partial handover amount must be greater than zero."))
-    if handover_type == "Final Settlement" and amount < remaining_before - TOLERANCE and not notes:
+
+    final = handover_type == "Final Settlement"
+    shortage_amount = _money(max(0, remaining - amount)) if final else 0
+    if shortage_amount > TOLERANCE and not notes:
         frappe.throw(_("Enter the reason for the shortage before final settlement."))
 
-    settlement = _ensure_delivery_settlement(shift, delivery_boy)
-    shortage_to_allocate = (
-        max(0, _money(remaining_before - amount))
-        if handover_type == "Final Settlement"
-        else 0
-    )
     allocations = _build_delivery_allocations(
-        delivery_boy,
-        amount,
-        shortage_to_allocate,
-        shift.name,
-        branch,
+        summary.cash_sources, amount, shortage_amount, shift.name,
     )
+    if abs(sum(flt(row["amount"]) for row in allocations) - amount - shortage_amount) > TOLERANCE:
+        frappe.throw(_("Custody handover allocations do not match the cash and shortage."))
+    handover = shortage = None
+    with custody_write():
+        if amount > TOLERANCE or shortage_amount > TOLERANCE:
+            handover = frappe.new_doc("Delivery Handover")
+            handover.update(dict(
+                delivery_settlement=settlement.name, delivery_boy=delivery_boy, shift_reference=shift.name,
+                branch=shift.branch, handover_type=handover_type, handover_method="Cash", amount=amount,
+                received_by=frappe.session.user, received_at=now_datetime(), notes=notes,
+                reference_number=request_id,
+            ))
+            if _has_field("Delivery Handover", COLLECTION_SHIFT_FIELD):
+                handover.set(COLLECTION_SHIFT_FIELD, shift.name)
+            for values in allocations:
+                handover.append("custom_allocations", values)
+            handover.insert(ignore_permissions=True)
+            handover.flags.ignore_permissions = True
+            handover.submit()
 
-    handover = frappe.new_doc("Delivery Handover")
-    handover.delivery_settlement = settlement.name
-    handover.delivery_boy = delivery_boy
-    handover.shift_reference = shift.name
-    handover.set(BRANCH_FIELD, branch)
-    if _has_field("Delivery Handover", COLLECTION_SHIFT_FIELD):
-        handover.set(COLLECTION_SHIFT_FIELD, shift.name)
-    handover.handover_type = handover_type
-    handover.handover_method = "Cash"
-    handover.amount = amount
-    handover.received_by = frappe.session.user
-    handover.received_at = now_datetime()
-    handover.notes = notes
-    if _has_field("Delivery Handover", "custom_allocations"):
-        for values in allocations:
-            handover.append("custom_allocations", values)
-    handover.flags.ignore_permissions = True
-    handover.insert(ignore_permissions=True)
-    handover.flags.ignore_permissions = True
-    handover.submit()
+        total_handed_over = _money(summary.handed_over_amount + amount)
+        for member in settlement.invoices:
+            sources = [row for row in summary.cash_sources if row.sales_invoice == member.invoice_number]
+            if sources:
+                member.amount = _money(sum(row.original_amount for row in sources))
+                member.confirmed_collection_amount = member.amount
+                member.collection_received_by = "Delivery Boy"
+                member.collection_status = "Confirmed"
+                member.mode_of_payment = "Cash"
+                member.payment_entry = sources[0].payment_entry or None
+        settlement.total_expected = summary.expected_amount
+        settlement.total_collected_by_driver = summary.expected_amount
+        settlement.paid_cash = summary.expected_amount
+        settlement.total_handed_over = total_handed_over
+        settlement.handover_count = summary.handover_count + bool(handover)
+        settlement.last_handover_at = handover.received_at if handover else summary.last_handover_at
+        settlement.remaining_with_driver = 0 if final else _money(remaining - amount)
+        if final:
+            if shortage_amount > TOLERANCE:
+                shortage = _ensure_driver_shortage(
+                    settlement, handover, summary.expected_amount, total_handed_over, notes,
+                )
+            settlement.final_difference = _money(total_handed_over - summary.expected_amount)
+            settlement.difference_reason = notes if shortage else ""
+            settlement.settlement_status = "Disputed" if shortage else "Settled"
+        else:
+            settlement.settlement_status = "Partial Handover"
 
-    linked_handovers = frappe.get_all(
-        "Delivery Handover",
-        filters={
-            "delivery_settlement": settlement.name,
-            "handover_method": "Cash",
-            "docstatus": 1,
-        },
-        fields=["amount", "handover_type"],
-        limit_page_length=5000,
-    )
-    total_handed_over = _money(sum(_money(row.amount) for row in linked_handovers))
-
-    settlement.reload()
-    settlement.total_handed_over = total_handed_over
-    settlement.handover_count = len(linked_handovers)
-    settlement.last_handover_at = now_datetime()
-
-    shortage = None
-    if handover_type == "Final Settlement":
-        shortage = _ensure_driver_shortage(
-            settlement=settlement,
-            final_handover=handover,
-            expected_amount=_money(settlement.total_expected),
-            handed_over_amount=total_handed_over,
-            reason=notes,
-        )
-        shortage_amount = _money(shortage.shortage_amount) if shortage else 0
-        settlement.remaining_with_driver = 0
-        settlement.final_difference = _money(total_handed_over - _money(settlement.total_expected))
-        settlement.difference_reason = notes if shortage_amount > TOLERANCE else ""
-        settlement.settlement_status = "Disputed" if shortage_amount > TOLERANCE else "Settled"
-        settlement.settled_at = now_datetime()
-        settlement.settled_by = frappe.session.user
-    else:
-        settlement.remaining_with_driver = max(
-            0,
-            _money(_money(settlement.total_expected) - total_handed_over),
-        )
-        settlement.settlement_status = "Partial Handover"
-
-    settlement.flags.ignore_permissions = True
-    settlement.save(ignore_permissions=True)
-    if handover_type == "Final Settlement" and settlement.docstatus == 0:
-        settlement.flags.ignore_permissions = True
-        settlement.submit()
+        settlement.save(ignore_permissions=True)
+        if final:
+            settlement.flags.ignore_permissions = True
+            settlement.submit()
 
     _refresh_payment_entry_collection_shifts(
-        [row.get("payment_entry") for row in allocations if row.get("payment_entry")]
+        [row["payment_entry"] for row in allocations if row.get("payment_entry")],
     )
-    frappe.db.commit()
+    # Frappe commits the POST only after successful completion.
+    return _custody_handover_result(settlement, handover.name if handover else None,
+                                   handover_type, shortage.name if shortage else None)
 
+
+def _approved_without_final_handover(settlement):
+    if (settlement.docstatus != 1 or settlement.settlement_status != "Settled"
+            or settlement.remaining_with_driver or settlement.final_difference
+            or abs(flt(settlement.total_expected) - flt(settlement.total_handed_over)) > TOLERANCE):
+        return False
+    return not frappe.db.get_value(
+        "Delivery Handover",
+        {"delivery_settlement": settlement.name, "handover_type": "Final Settlement", "docstatus": 1},
+        "name", for_update=True,
+    )
+
+
+def _custody_handover_result(settlement, handover, handover_type, shortage):
     return {
         "settlement": settlement.name,
-        "handover": handover.name,
+        "handover": handover,
         "handover_type": handover_type,
-        "requested_handover_type": requested_handover_type,
-        "forced_partial": 1 if forced_partial else 0,
-        "active_orders": [
-            {
-                "name": row.name,
-                "customer_name": row.customer_name or row.customer,
-                "grand_total": _money(row.grand_total),
-                "status": row.custom_delivery_status,
-                "delivery_shift": _effective_delivery_shift(row),
-            }
-            for row in active_orders
-        ],
-        "expected_amount": _money(settlement.total_expected),
-        "handed_over_amount": total_handed_over,
-        "shortage_amount": _money(shortage.shortage_amount) if shortage else 0,
-        "shortage": shortage.name if shortage else "",
+        "expected_amount": settlement.total_expected,
+        "handed_over_amount": settlement.total_handed_over,
+        "shortage_amount": abs(flt(settlement.final_difference)) if shortage else 0,
+        "shortage": shortage,
         "settlement_status": settlement.settlement_status,
-        "branch": branch,
-        "collection_shift": shift.name,
-        "allocation_count": len(allocations),
     }
 
-
-
-def _finalize_covered_delivery_settlements(shift):
-    """Submit draft settlements that are fully covered and have no active orders.
-
-    This handles the valid case where the driver handed over all currently
-    collected cash as a Partial Handover while still outside, then completed
-    the remaining delivery without collecting more cash.
-    """
-    rows = frappe.get_all(
-        "Delivery Settlement",
-        filters={
-            "shift_reference": shift.name,
-            "docstatus": 0,
-        },
-        fields=["name", "delivery_boy"],
-        limit_page_length=5000,
-    )
-    finalized = []
-    for row in rows:
-        doc = frappe.get_doc("Delivery Settlement", row.name)
-        branch = str(doc.get(BRANCH_FIELD) or "").strip()
-        outstanding = _money(
-            sum(
-                _money(item.remaining_amount)
-                for item in _delivery_outstanding_rows(
-                    row.delivery_boy,
-                    branch=branch,
-                )
-            )
-        )
-        if outstanding > TOLERANCE:
-            continue
-        if _active_delivery_orders(None, row.delivery_boy):
-            continue
-        if driver_outside_orders(row.delivery_boy):
-            continue
-
-        handovers = frappe.get_all(
-            "Delivery Handover",
-            filters={
-                "delivery_settlement": doc.name,
-                "handover_method": "Cash",
-                "docstatus": 1,
-            },
-            fields=["amount"],
-            limit_page_length=5000,
-        )
-        handed_over = _money(sum(_money(item.amount) for item in handovers))
-        doc.total_handed_over = handed_over
-        doc.remaining_with_driver = 0
-        doc.final_difference = _money(handed_over - _money(doc.total_expected))
-        if abs(doc.final_difference) > TOLERANCE:
-            # The remaining collection was completed in another Collection
-            # Shift. Close this shift-local settlement only for the amount
-            # actually received here; no shortage is created because the
-            # global driver balance is already fully covered.
-            doc.total_expected = handed_over
-            doc.total_collected_by_driver = handed_over
-            doc.final_difference = 0
-            doc.difference_reason = "Remaining collection completed in another Collection Shift."
-        doc.settlement_status = "Settled"
-        doc.settled_at = now_datetime()
-        doc.settled_by = frappe.session.user
-        doc.flags.ignore_permissions = True
-        doc.save(ignore_permissions=True)
-        doc.flags.ignore_permissions = True
-        doc.submit()
-        finalized.append(doc.name)
-    return finalized
 
 def _blockers(
     shift,
@@ -3136,6 +3047,14 @@ def _blockers(
                 "rows": unsettled,
             }
         )
+
+    open_cycles = _open_custody_summaries(shift)
+    if open_cycles:
+        blockers.append({
+            "code": "OPEN_DELIVERY_CUSTODY",
+            "message": _("Approve final settlement for each open delivery custody cycle."),
+            "rows": open_cycles,
+        })
 
     orphan_rows = _orphan_till_gl_rows(shift)
     if orphan_rows:
@@ -4500,6 +4419,7 @@ def _freeze_shift_for_review(
     review_notes=None,
 ):
     """Freeze an active shift inside the current database transaction."""
+    shift = _get_shift(shift.name, for_update=True)
     if _shift_operational_state(shift) != ACTIVE_SHIFT:
         frappe.throw(_("Only an active shift can be moved to review."))
 
@@ -4772,7 +4692,7 @@ def rollover_shift(
     delivery orders to the new Delivery Shift. Sales Shift never changes.
     """
     frappe.only_for("System Manager")
-    shift = _get_shift(shift_name, require_active=True)
+    shift = _get_shift(shift_name, require_active=True, for_update=True)
 
     _validate_review_freeze_ready(shift)
 
@@ -5355,12 +5275,11 @@ def _close_shift_core(
     commit=True,
 ):
 
-    shift = _get_shift(shift_name)
+    shift = _get_shift(shift_name, for_update=True)
     shift_state = _shift_operational_state(shift)
     if shift_state != UNDER_REVIEW_SHIFT:
         frappe.throw(_("Start Review & Freeze before final shift close."))
     terminals = _terminal_summary(shift)
-    auto_finalized_settlements = _finalize_covered_delivery_settlements(shift)
 
     blockers = _blockers(
         shift,
@@ -5517,7 +5436,7 @@ def _close_shift_core(
         "closing_cash_movements": closing_movements,
         "electronic_entries": electronic_entries,
         "delivery_entries": delivery_entries,
-        "auto_finalized_delivery_settlements": auto_finalized_settlements,
+        "auto_finalized_delivery_settlements": [],
     }
 
 
@@ -5587,7 +5506,7 @@ def close_and_open_shift(
 ):
     """Close the current shift and open its successor atomically."""
     frappe.only_for("System Manager")
-    shift = _get_shift(shift_name, require_active=True)
+    shift = _get_shift(shift_name, require_active=True, for_update=True)
     new_opening_balance = _money(new_opening_balance)
     if new_opening_balance < -TOLERANCE:
         frappe.throw(_("New shift opening balance cannot be negative."))

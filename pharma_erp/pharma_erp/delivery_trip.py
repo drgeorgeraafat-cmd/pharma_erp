@@ -2,7 +2,11 @@ import json
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, get_datetime, getdate, now_datetime, nowdate, time_diff_in_seconds
+from frappe.utils import cint, flt, get_datetime, now_datetime, time_diff_in_seconds
+
+from pharma_erp.pharma_erp.delivery_custody import (
+    lock_shift, require_driver_invoice, require_driver_trip, trip_in_open_custody,
+)
 
 from pharma_erp.pharma_erp.branch_operational_integration import (
     resolve_operational_branch,
@@ -100,7 +104,7 @@ def get_current_open_shift(company=None, branch=None):
     """Return the current open Pharmacy Shift Closing record.
 
     The custom DocType can differ between installations, so the lookup uses
-    common status, company, date, user and closing-time field names. Draft
+    common status, company, user and closing-time field names. Draft
     records are treated as open. Submitted records are accepted only when
     their status explicitly means open/active/in progress.
     """
@@ -129,16 +133,6 @@ def get_current_open_shift(company=None, branch=None):
     company_fields = [
         name for name in ("company", "custom_company") if meta.has_field(name)
     ]
-    date_fields = [
-        name for name in (
-            "posting_date",
-            "shift_date",
-            "date",
-            "opening_date",
-            "start_date",
-        )
-        if meta.has_field(name)
-    ]
     user_fields = [
         name for name in (
             "user",
@@ -164,7 +158,7 @@ def get_current_open_shift(company=None, branch=None):
     fields = ["name", "docstatus", "creation", "modified", "owner"]
     if meta.has_field(BRANCH_FIELD):
         fields.append(BRANCH_FIELD)
-    for fieldname in status_fields + company_fields + date_fields + user_fields + close_fields:
+    for fieldname in status_fields + company_fields + user_fields + close_fields:
         if fieldname not in fields:
             fields.append(fieldname)
 
@@ -207,7 +201,6 @@ def get_current_open_shift(company=None, branch=None):
     best = None
     best_score = None
     current_user = frappe.session.user
-    today_value = getdate(nowdate())
 
     for row in rows:
         if branch and str(row.get(BRANCH_FIELD) or "").strip() != branch:
@@ -248,19 +241,6 @@ def get_current_open_shift(company=None, branch=None):
             score += 20
         elif row.get("owner") == current_user:
             score += 10
-
-        shift_date = next(
-            (row.get(fieldname) for fieldname in date_fields if row.get(fieldname)),
-            None,
-        )
-        if shift_date:
-            try:
-                if getdate(shift_date) == today_value:
-                    score += 15
-                else:
-                    score -= 5
-            except Exception:
-                pass
 
         marker = (score, str(row.creation or row.modified or ""))
         if best_score is None or marker > best_score:
@@ -598,31 +578,33 @@ def create_trip(invoice_names, vehicle=None, shift_reference=None, delivery_meth
 
     driver = _driver_for_employee(employee)
     defaults = get_trip_defaults(company=company, branch=branch)
-    vehicle = vehicle or defaults.vehicle
-    if not vehicle:
-        frappe.throw(_("حدد Vehicle للرحلة أو ضع قيمة افتراضية في Delivery Trip."))
-    if not frappe.db.exists("Vehicle", vehicle):
-        frappe.throw(_("Vehicle غير موجود: {0}").format(vehicle))
-
-    current_shift = defaults.shift_reference or get_current_open_shift(
-        company=company,
-        branch=branch,
-    )
-    if not current_shift:
-        frappe.throw(
-            _("لا يوجد Pharmacy Shift Closing مفتوح حاليًا. افتح الشيفت أولًا ثم أعد إنشاء الرحلة.")
-        )
-    requested_shift = str(shift_reference or "").strip()
-    if requested_shift and requested_shift != current_shift:
-        frappe.throw(
-            _(
-                "Selected Shift {0} is not the active Shift for Branch {1}."
-            ).format(requested_shift, branch)
-        )
-    shift_reference = requested_shift or current_shift
-    shift, shift_branch = require_attributed_shift(shift_reference)
-    if shift.company != company or shift_branch != branch:
+    current_shift = defaults.shift_reference
+    shift = lock_shift(current_shift)
+    if shift.company != company or shift.branch != branch:
         frappe.throw(_("Delivery Trip Shift must match the Sales Invoice Branch and Company."))
+    if shift_reference and shift_reference != shift.name:
+        frappe.throw(_("The requested shift is not the current delivery shift."))
+    if ((vehicle and vehicle != defaults.vehicle)
+            or (delivery_method and delivery_method != defaults.delivery_method)):
+        frappe.throw(_("Vehicle and delivery method are determined by the server."))
+    vehicle = defaults.vehicle
+    delivery_method = defaults.delivery_method
+    if not vehicle or not frappe.db.exists("Vehicle", vehicle):
+        frappe.throw(_("Configure a valid Vehicle for Delivery Trip."))
+    method_field = frappe.get_meta(TRIP_DOCTYPE).get_field("custom_delivery_method")
+    options = {value.strip() for value in (method_field.options or "").splitlines()} if method_field else set()
+    if delivery_method not in options:
+        frappe.throw(_("Configure a valid delivery method for Delivery Trip."))
+
+    invoices = [frappe.get_doc("Sales Invoice", name, for_update=True) for name in names]
+    for invoice in invoices:
+        require_driver_invoice(invoice, employee, for_update=True)
+        if (invoice.company != company or invoice.get("custom_pharmacy_branch") != branch
+                or (invoice.get("custom_delivery_shift") or invoice.get("custom_pharmacy_shift")) != shift.name
+                or invoice.get("custom_delivery_status") != "Ready for Delivery"
+                or _active_trip_name_from_invoice(invoice) or not can_depart(invoice)):
+            frappe.throw(_("Order {0} is no longer eligible for this trip.").format(invoice.name))
+    shift_reference = shift.name
 
     trip = frappe.new_doc(TRIP_DOCTYPE)
     if trip.meta.has_field("naming_series") and not trip.get("naming_series"):
@@ -647,7 +629,7 @@ def create_trip(invoice_names, vehicle=None, shift_reference=None, delivery_meth
     _set_if_has(
         trip,
         "custom_delivery_method",
-        delivery_method or defaults.delivery_method or "Motorcycle",
+        delivery_method,
     )
 
     for invoice in invoices:
@@ -685,7 +667,10 @@ def start_trip(trip_name, employee=None, delivery_user=None):
         frappe.throw(_("رقم الرحلة مطلوب."))
 
     trip = frappe.get_doc(TRIP_DOCTYPE, trip_name)
+    lock_shift(trip.get("custom_shift_reference"), allow_review=True)
+    trip = frappe.get_doc(TRIP_DOCTYPE, trip_name, for_update=True)
     _validate_trip_owner(trip, employee)
+    require_driver_trip(trip, trip.get("employee"), for_update=True)
 
     if trip.docstatus != 0:
         frappe.throw(_("لا يمكن بدء رحلة بدأت أو أُلغيت بالفعل."))
@@ -871,7 +856,10 @@ def return_trip_to_pharmacy(trip_name, employee=None):
         frappe.throw(_("رقم الرحلة مطلوب."))
 
     trip = frappe.get_doc(TRIP_DOCTYPE, trip_name)
+    lock_shift(trip.get("custom_shift_reference"), allow_review=True)
+    trip = frappe.get_doc(TRIP_DOCTYPE, trip_name, for_update=True)
     _validate_trip_owner(trip, employee)
+    require_driver_trip(trip, trip.get("employee"), for_update=True)
 
     if trip.docstatus != 1:
         frappe.throw(_("الرحلة ليست في حالة تسمح بتسجيل الرجوع."))
@@ -990,45 +978,38 @@ def get_trip_summaries(trip_names):
     return [get_trip_summary(name) for name in names]
 
 
-def get_employee_trip_summaries(employee, include_completed_today=True):
+def get_employee_trip_summaries(employee, *, invoice_names=None):
     if not employee:
         return []
-
-    trip_names = frappe.get_all(
-        TRIP_DOCTYPE,
-        filters={
-            "employee": employee,
-            "docstatus": ["<", 2],
-        },
-        pluck="name",
-        order_by="creation desc",
-        limit_page_length=100,
-    )
-
-    results = []
-    today_value = getdate(nowdate())
-    for trip_name in trip_names:
-        summary = get_trip_summary(trip_name)
-        operational = summary.get("custom_operational_status") or "Ready"
-        if operational in ACTIVE_TRIP_STATUSES:
-            results.append(summary)
-            continue
-        if include_completed_today and operational == "Completed":
-            completed_at = summary.get("custom_returned_at") or summary.get("modified")
-            if completed_at and getdate(completed_at) == today_value:
-                results.append(summary)
-
-    return results
+    filters = {"employee": employee, "docstatus": ["<", 2]}
+    if invoice_names is not None:
+        if not invoice_names:
+            return []
+        parents = frappe.get_all(
+            "Delivery Stop",
+            filters={"parenttype": TRIP_DOCTYPE,
+                     "custom_parent_delivery_invoice": ["in", invoice_names]},
+            pluck="parent",
+        )
+        if not parents:
+            return []
+        filters["name"] = ["in", list(set(parents))]
+    names = frappe.get_all(TRIP_DOCTYPE, filters=filters, pluck="name", order_by="creation desc")
+    return [
+        get_trip_summary(name) for name in names
+        if trip_in_open_custody(frappe.get_doc(TRIP_DOCTYPE, name), employee)
+    ]
 
 
-def annotate_orders_with_trips(orders):
+def annotate_orders_with_trips(orders, *, summaries=None):
     trip_names = []
     for order in orders:
         trip_name = order.get(TRIP_FIELD) if sales_invoice_has(TRIP_FIELD) else ""
         if trip_name and trip_name not in trip_names:
             trip_names.append(trip_name)
 
-    summaries = get_trip_summaries(trip_names)
+    if summaries is None:
+        summaries = get_trip_summaries(trip_names)
     by_name = {row.name: row for row in summaries}
 
     for order in orders:

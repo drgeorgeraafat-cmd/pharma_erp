@@ -1,5 +1,6 @@
 import json
 import re
+from collections import defaultdict
 
 import frappe
 from frappe import _
@@ -2520,6 +2521,7 @@ def get_invoice_history_details(invoice):
     if not invoice:
         return None
     doc = frappe.get_doc("Sales Invoice", invoice)
+    doc.check_permission("read")
     if doc.docstatus != 1:
         frappe.throw(_("Select a submitted Sales Invoice."))
 
@@ -4049,6 +4051,14 @@ def get_returnable_invoice(invoice, return_request=None):
                 }
             )
 
+    returnable_sources = {row["source_invoice"] for row in rows}
+    apply_to_original = bool(rows) and _is_cod_receivables_return(source, partial_request) and all(
+        _is_unpaid_cod_source(doc, source) for doc in source_docs if doc.name in returnable_sources
+    )
+    review_required = bool(partial_request or delivery_return_context) and not (
+        apply_to_original
+        or (not partial_request and len(source_docs) == 1 and _supports_linked_paid_refund(source))
+    )
     return {
         "name": source.name,
         "customer": source.customer,
@@ -4058,6 +4068,9 @@ def get_returnable_invoice(invoice, return_request=None):
         "group_invoices": [doc.name for doc in source_docs],
         "delivery_return_request": partial_request.name if partial_request else "",
         "return_type": partial_request.return_type if partial_request else "",
+        "apply_to_original_invoice": apply_to_original,
+        "delivery_return_review_required": review_required,
+        "include_delivery_fee": bool(apply_to_original and delivery_return_context),
         "items": rows,
     }
 
@@ -4110,6 +4123,292 @@ def _is_pending_delivery_return(source):
     )
 
     return bool(strict_pending or workflow_marked)
+
+
+def _is_cod_without_prepayment(invoice):
+    # Pharmacy POS Home Delivery and its add-ons can leave the timing blank.
+    return (
+        invoice.get("custom_delivery_payment_timing") in (None, "", "Collect on Delivery")
+        and flt(invoice.get("custom_prepaid_amount")) <= 0
+        and not invoice.get("custom_prepaid_payment_entry")
+    )
+
+
+def _is_cod_receivables_return(parent, request=None):
+    from pharma_erp.pharma_erp.delivery_partial_return import (
+        INVOICE_ACTIVE_REQUEST,
+        RETURN_TYPE_PARTIAL,
+        STATUS_AWAITING_REVIEW,
+    )
+    from pharma_erp.pharma_erp.delivery_return_workflow import (
+        DELIVERY_RETURNED,
+        DRIVER_RETURNED,
+        DRIVER_RETURN_STATUS_FIELD,
+        RETURN_AWAITING_REVIEW,
+        RETURN_CREDIT_NOTE_DRAFT,
+        RETURN_STATUS_FIELD,
+    )
+
+    if (
+        parent.docstatus != 1
+        or cint(parent.get("is_return"))
+        or parent.get("custom_order_type") != "Home Delivery"
+        or not _is_cod_without_prepayment(parent)
+        or parent.get(DRIVER_RETURN_STATUS_FIELD) != DRIVER_RETURNED
+    ):
+        return False
+    if request:
+        return (
+            request.sales_invoice == parent.name
+            and request.return_type == RETURN_TYPE_PARTIAL
+            and request.status == STATUS_AWAITING_REVIEW
+            and parent.get(INVOICE_ACTIVE_REQUEST) in (None, "", request.name)
+        )
+    return (
+        _is_pending_delivery_return(parent)
+        and parent.get("custom_delivery_status") == DELIVERY_RETURNED
+        and parent.get(RETURN_STATUS_FIELD) in {RETURN_AWAITING_REVIEW, RETURN_CREDIT_NOTE_DRAFT}
+    )
+
+
+def _is_unpaid_cod_source(source, parent):
+    add_on = source.name != parent.name and source.get(ADD_ON_PARENT_FIELD) == parent.name
+    return (
+        source.docstatus == 1
+        and not cint(source.get("is_return"))
+        and source.get("custom_order_type") == "Home Delivery"
+        and (source.name == parent.name or add_on)
+        and source.company == parent.company
+        and source.customer == parent.customer
+        and _is_cod_without_prepayment(source)
+        and flt(source.outstanding_amount, source.precision("outstanding_amount")) > 0
+    )
+
+
+def _supports_linked_paid_refund(source):
+    # The existing single-invoice path honors paid refund inputs.
+    # Grouped delivery handlers always post no-payment Credit Notes.
+    return flt(source.outstanding_amount, source.precision("outstanding_amount")) == 0
+
+
+def _require_delivery_application(data):
+    if not cint(data.get("apply_to_original_invoice")):
+        frappe.throw(_(
+            "This linked delivery return requires a verified receivable application. "
+            "Reload the return or ask Finance to review the source invoice balances."
+        ))
+
+
+def _require_cod_receivables_return(parent, request=None):
+    if not _is_cod_receivables_return(parent, request):
+        frappe.throw(_("The unpaid COD return is no longer ready to apply. Reload the return."))
+
+
+def _validate_cod_receivables_amount(source, parent, credit_note, *, calculate=False):
+    from erpnext.accounts.doctype.sales_invoice.sales_invoice import get_total_in_party_account_currency
+
+    if not _is_unpaid_cod_source(source, parent) or credit_note.return_against != source.name:
+        frappe.throw(_("The original invoice is no longer eligible for this application. Reload the return."))
+    if calculate:
+        _validate_cod_return_quantities(source, credit_note)
+        credit_note.party_account_currency = source.party_account_currency
+        credit_note.calculate_taxes_and_totals()
+    precision = source.precision("outstanding_amount")
+    amount = -flt(get_total_in_party_account_currency(credit_note), precision)
+    if not 0 < amount <= flt(source.outstanding_amount, precision):
+        frappe.throw(_("The calculated return exceeds the eligible receivable or has no value. Reload the return."))
+
+
+def _validate_cod_return_quantities(source, credit_note):
+    sold = {item.name: flt(item.qty, 6) for item in source.items}
+    quantities = {item.sales_invoice_item: -flt(item.qty, 6) for item in credit_note.items}
+    if (
+        not quantities or len(quantities) != len(credit_note.items)
+        or any(item not in sold or quantity <= 0 for item, quantity in quantities.items())
+    ):
+        frappe.throw(_("The selected return items do not match the original invoice."))
+    # Read current submitted rows after locking the source. A pre-lock
+    # consistent snapshot could miss a return that just committed.
+    returned = defaultdict(float)
+    for row in frappe.db.sql(
+        """
+        SELECT item.sales_invoice_item, item.qty
+        FROM `tabSales Invoice` note
+        JOIN `tabSales Invoice Item` item ON item.parent = note.name
+        WHERE note.return_against = %(source)s AND note.docstatus = 1
+          AND note.is_return = 1 AND item.sales_invoice_item IN %(items)s
+        FOR UPDATE
+        """,
+        {"source": source.name, "items": tuple(quantities)},
+        as_dict=True,
+    ):
+        returned[row.sales_invoice_item] += abs(flt(row.qty, 6))
+    if any(flt(quantity + returned[item], 6) > sold[item] for item, quantity in quantities.items()):
+        frappe.throw(_("The selected quantity was already returned. Reload the return."))
+
+
+def _save_pos_credit_note(credit_note, *, application_source, parent):
+    credit_note.insert()
+    _validate_cod_receivables_amount(application_source, parent, credit_note)
+    credit_note.submit()
+
+
+def _cod_return_ledger_application(source, credit_note):
+    # ERPNext either posts the Credit Note directly against the invoice or
+    # transfers its credit via a system-generated two-line reconciliation JE.
+    # Only one side of a matched transfer reduces the original receivable.
+    rows = frappe.db.sql(
+        """
+        SELECT ple.voucher_type, ple.voucher_no, ple.against_voucher_no,
+               ple.amount_in_account_currency AS amount, journal.name AS reconciliation
+        FROM `tabPayment Ledger Entry` ple
+        LEFT JOIN `tabJournal Entry` journal
+          ON ple.voucher_type = 'Journal Entry'
+         AND journal.name = ple.voucher_no AND journal.docstatus = 1
+         AND journal.company = ple.company
+         AND journal.voucher_type = 'Credit Note' AND journal.is_system_generated = 1
+         AND (SELECT COUNT(*) FROM `tabJournal Entry Account` a
+               WHERE a.parent = journal.name AND a.parenttype = 'Journal Entry'
+                 AND a.parentfield = 'accounts') = 2
+        WHERE ple.company = %(company)s AND ple.party_type = 'Customer'
+          AND ple.party = %(customer)s AND ple.account_type = 'Receivable'
+          AND ple.account = %(account)s AND ple.account_currency = %(currency)s
+          AND ple.against_voucher_type = 'Sales Invoice'
+          AND ple.against_voucher_no IN (%(source)s, %(credit_note)s)
+          AND ple.delinked = 0
+        """,
+        {
+            "company": source.company,
+            "customer": source.customer,
+            "account": source.debit_to,
+            "currency": source.party_account_currency,
+            "source": source.name,
+            "credit_note": credit_note.name,
+        },
+        as_dict=True,
+    )
+    precision = source.precision("outstanding_amount")
+    balances = defaultdict(float)
+    transfers = defaultdict(lambda: defaultdict(float))
+    issued = direct = original = 0
+    for row in rows:
+        amount = flt(row.amount)
+        balances[row.against_voucher_no] += amount
+        if row.voucher_type == "Sales Invoice" and row.voucher_no == credit_note.name:
+            issued -= amount
+            if row.against_voucher_no == source.name:
+                direct -= amount
+        elif row.voucher_type == "Sales Invoice" and row.voucher_no == row.against_voucher_no == source.name:
+            original += amount
+        elif row.reconciliation:
+            transfers[row.reconciliation][row.against_voucher_no] += amount
+
+    applied = direct
+    for transfer in transfers.values():
+        reduction = -flt(transfer[source.name], precision)
+        if reduction > 0 and reduction == flt(transfer[credit_note.name], precision):
+            applied += reduction
+
+    applied = flt(applied, precision)
+    issued = flt(issued, precision)
+    credit_balance = flt(balances[credit_note.name], precision)
+    # With unexpected links or incomplete ledger rows, report an unverified
+    # amount rather than an inferred allocation from invoice totals.
+    verified = original > 0 and issued > 0 and 0 <= applied <= issued
+    return {
+        "original_invoice": source.name,
+        "credit_note": credit_note.name,
+        "currency": source.party_account_currency,
+        "amount_applied": applied if verified else None,
+        "original_outstanding": flt(balances[source.name], precision) if original > 0 else None,
+        "credit_note_outstanding": credit_balance if issued > 0 else None,
+        "confirmed": verified and applied == issued and credit_balance == 0,
+    }
+
+
+def _has_delivery_credit_note_link(source, note):
+    from pharma_erp.pharma_erp.delivery_partial_return import (
+        ITEM_DOCTYPE,
+        REQUEST_DOCTYPE,
+        RETURN_TYPE_FULL,
+        RETURN_TYPE_PARTIAL,
+        STATUS_AWAITING_REVIEW,
+        STATUS_PARTIAL_COMPLETED,
+        _request_item_credit_note,
+        _request_item_source_invoice,
+    )
+    from pharma_erp.pharma_erp.delivery_return_workflow import (
+        RETURN_COMPLETED,
+        RETURN_CREDIT_NOTE_DRAFT,
+    )
+
+    sold = {row.name: flt(row.qty, 6) for row in source.items}
+    returned = defaultdict(float)
+    for row in note.items:
+        if not row.sales_invoice_item or flt(row.qty, 6) >= 0:
+            return False
+        returned[row.sales_invoice_item] -= flt(row.qty, 6)
+    actual = {item: flt(qty, 6) for item, qty in returned.items()}
+    if not actual or any(qty > sold.get(item, 0) for item, qty in actual.items()):
+        return False
+    if (
+        source.get("custom_delivery_return_type") == RETURN_TYPE_FULL
+        and source.get("custom_delivery_return_status") in {RETURN_CREDIT_NOTE_DRAFT, RETURN_COMPLETED}
+        and source.get("custom_delivery_return_credit_note") == note.name
+    ):
+        return True
+
+    parent_name = source.get(ADD_ON_PARENT_FIELD) or source.name
+    request_names = frappe.get_all(
+        ITEM_DOCTYPE,
+        filters={"parenttype": REQUEST_DOCTYPE, "parentfield": "items", "credit_note": note.name},
+        pluck="parent",
+        distinct=True,
+    )
+    if len(request_names) != 1:
+        return False
+    request = frappe.get_doc(REQUEST_DOCTYPE, request_names[0])
+    if (
+        request.return_type != RETURN_TYPE_PARTIAL
+        or request.status not in {STATUS_AWAITING_REVIEW, STATUS_PARTIAL_COMPLETED}
+        or request.sales_invoice != parent_name
+        or request.company != source.company
+        or request.customer != source.customer
+    ):
+        return False
+    expected = {}
+    for row in request.items:
+        row_source = _request_item_source_invoice(request, row)
+        row_note = _request_item_credit_note(row)
+        if row_source == source.name:
+            if row_note != note.name or row.source_item in expected:
+                return False
+            expected[row.source_item] = flt(row.return_qty, 6)
+        elif row_note == note.name:
+            return False
+    return expected == actual
+
+
+@frappe.whitelist(methods=["GET"])
+def get_delivery_return_application(credit_note):
+    """Read the application after the return transaction has committed."""
+    note = frappe.get_doc("Sales Invoice", credit_note)
+    note.check_permission("read")
+    if note.docstatus != 1 or not cint(note.is_return) or not note.return_against or cint(note.is_pos) or note.payments:
+        frappe.throw(_("Select a submitted linked delivery Credit Note."))
+
+    source = frappe.get_doc("Sales Invoice", note.return_against)
+    source.check_permission("read")
+    if (
+        source.docstatus != 1 or cint(source.is_return)
+        or source.get("custom_order_type") != "Home Delivery"
+        or note.company != source.company or note.customer != source.customer
+        or note.debit_to != source.debit_to
+        or note.party_account_currency != source.party_account_currency
+        or not _has_delivery_credit_note_link(source, note)
+    ):
+        frappe.throw(_("Select a submitted linked delivery Credit Note."))
+    return _cod_return_ledger_application(source, note)
 
 
 def _sync_delivery_return_workflow(source, return_doc, request_name=None):
@@ -4168,6 +4467,7 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
         _request_item_source_invoice,
     )
 
+    _require_delivery_application(data)
     if not frappe.db.exists(REQUEST_DOCTYPE, request_name):
         frappe.throw(_("طلب المرتجع غير موجود."))
     request = frappe.get_doc(REQUEST_DOCTYPE, request_name)
@@ -4177,7 +4477,9 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
     parent_name = str(data.get("invoice") or "").strip()
     if not parent_name or request.sales_invoice != parent_name:
         frappe.throw(_("طلب المرتجع الجزئي لا يخص الفاتورة المحددة."))
-    parent = frappe.get_doc("Sales Invoice", parent_name)
+    parent = frappe.get_doc("Sales Invoice", parent_name, for_update=True)
+    request = frappe.get_doc(REQUEST_DOCTYPE, request_name, for_update=True)
+    _require_cod_receivables_return(parent, request)
 
     existing_notes = {
         _request_item_credit_note(row)
@@ -4204,6 +4506,8 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
         source_item = str(raw.get("source_item") or "").strip()
         if source_item not in request_map:
             frappe.throw(_("تم اختيار صنف غير موجود في طلب المرتجع الجزئي."))
+        if source_item in selected_map:
+            frappe.throw(_("Each original item can appear only once in the return selection."))
         expected = request_map[source_item]
         source_invoice = str(raw.get("source_invoice") or expected.source_invoice or "").strip()
         if source_invoice != expected.source_invoice:
@@ -4214,8 +4518,8 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
         selected_map[source_item] = frappe._dict({
             "source_invoice": source_invoice,
             "qty": qty,
-            "box_qty": flt(raw.get("box_qty"), 6),
-            "unit_qty": flt(raw.get("unit_qty"), 6),
+            "box_qty": expected.box_qty,
+            "unit_qty": expected.unit_qty,
         })
 
     missing = [row.item_code for row in request.items if row.source_item not in selected_map]
@@ -4227,10 +4531,12 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
         grouped.setdefault(selected.source_invoice, {})[source_item] = selected
 
     created_docs = []
+    applications = []
     workflow_result = frappe._dict({"linked": False, "complete": False})
+    delivery_fee_item = _get_settings().get("delivery_fee_item") or ""
     try:
         for source_invoice_name, group_selection in grouped.items():
-            source_doc = frappe.get_doc("Sales Invoice", source_invoice_name)
+            source_doc = frappe.get_doc("Sales Invoice", source_invoice_name, for_update=True)
             if source_doc.docstatus != 1 or cint(source_doc.get("is_return")):
                 frappe.throw(_("فاتورة المصدر {0} غير صالحة للمرتجع.").format(source_invoice_name))
             if source_doc.company != parent.company or source_doc.customer != parent.customer:
@@ -4242,6 +4548,8 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
                 selected = group_selection.get(row.sales_invoice_item)
                 if not selected:
                     continue
+                if delivery_fee_item and row.item_code == delivery_fee_item:
+                    frappe.throw(_("The delivery fee is retained on a partial customer return."))
                 maximum_qty = abs(flt(row.qty))
                 if selected.qty - maximum_qty > 1e-9:
                     frappe.throw(_("Return quantity exceeds the available quantity for {0}.").format(row.item_code))
@@ -4254,14 +4562,18 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
             return_doc.set("items", kept_rows)
             if not return_doc.items:
                 frappe.throw(_("No valid return items were selected for {0}.").format(source_invoice_name))
+            if set(group_selection) != {row.sales_invoice_item for row in kept_rows}:
+                frappe.throw(_("The selected return items do not match the original invoice."))
             return_doc.update_stock = 1
             return_doc.is_pos = 0
             return_doc.set("payments", [])
             if _has_field("Sales Invoice", "update_outstanding_for_self"):
                 return_doc.update_outstanding_for_self = 0
             return_doc.remarks = _("Delivery partial return request {0} for order {1}").format(request.name, parent.name)
-            return_doc.insert()
-            return_doc.submit()
+            _validate_cod_receivables_amount(source_doc, parent, return_doc, calculate=True)
+            applications.append((source_doc, return_doc))
+        for source_doc, return_doc in applications:
+            _save_pos_credit_note(return_doc, application_source=source_doc, parent=parent)
             created_docs.append(return_doc)
             workflow_result = _sync_delivery_return_workflow(source_doc, return_doc, request_name=request.name)
     except Exception:
@@ -4296,14 +4608,19 @@ def _create_full_delivery_group_returns(data, selections):
     """
     from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 
+    _require_delivery_application(data)
     source_name = str(data.get("invoice") or "").strip()
     if not source_name:
         frappe.throw(_("Select the original invoice."))
 
     selected_doc = frappe.get_doc("Sales Invoice", source_name)
     parent, group_docs = _get_submitted_delivery_group_docs(selected_doc)
-    if not _is_pending_delivery_return(parent):
-        frappe.throw(_("The selected order is not awaiting a full delivery return."))
+    parent = frappe.get_doc("Sales Invoice", parent.name, for_update=True)
+    _require_cod_receivables_return(parent)
+    group_docs = [
+        parent if doc.name == parent.name else frappe.get_doc("Sales Invoice", doc.name, for_update=True)
+        for doc in group_docs
+    ]
 
     docs_by_name = {doc.name: doc for doc in group_docs}
     item_source = {
@@ -4318,7 +4635,7 @@ def _create_full_delivery_group_returns(data, selections):
         source_item = str(raw.get("source_item") or "").strip()
         qty = flt(raw.get("qty"), 6)
         if not source_item or qty <= 0:
-            continue
+            frappe.throw(_("The selected return items do not match the original invoice."))
 
         expected_invoice = item_source.get(source_item)
         if not expected_invoice:
@@ -4327,7 +4644,10 @@ def _create_full_delivery_group_returns(data, selections):
         if source_invoice != expected_invoice or source_invoice not in docs_by_name:
             frappe.throw(_("The item source invoice does not match the delivery order."))
 
-        grouped.setdefault(source_invoice, {})[source_item] = frappe._dict(
+        group_selection = grouped.setdefault(source_invoice, {})
+        if source_item in group_selection:
+            frappe.throw(_("Each original item can appear only once in the return selection."))
+        group_selection[source_item] = frappe._dict(
             {
                 "source_invoice": source_invoice,
                 "source_item": source_item,
@@ -4342,12 +4662,16 @@ def _create_full_delivery_group_returns(data, selections):
 
     delivery_fee_item = _get_settings().get("delivery_fee_item") or ""
     created_docs = []
+    applications = []
     workflow_result = frappe._dict({"linked": False, "complete": False})
 
     try:
         for source_doc in group_docs:
             group_selection = grouped.get(source_doc.name, {})
             return_doc = make_sales_return(source_doc.name)
+            has_returnable_items = any(abs(flt(row.qty, 6)) > 0 for row in return_doc.items)
+            if has_returnable_items and not _is_unpaid_cod_source(source_doc, parent):
+                frappe.throw(_("A source invoice in this delivery return is paid or has an unresolved receivable. Ask Finance to review the group."))
 
             # Full delivery cancellation also reverses the service fee.  It is
             # added automatically on the source invoice that contains it, even
@@ -4356,6 +4680,7 @@ def _create_full_delivery_group_returns(data, selections):
                 for fee_row in return_doc.items:
                     if (
                         fee_row.item_code == delivery_fee_item
+                        and abs(flt(fee_row.qty, 6)) > 0
                         and fee_row.sales_invoice_item not in group_selection
                     ):
                         group_selection[fee_row.sales_invoice_item] = frappe._dict(
@@ -4392,8 +4717,8 @@ def _create_full_delivery_group_returns(data, selections):
                 kept_rows.append(row)
 
             return_doc.set("items", kept_rows)
-            if not return_doc.items:
-                continue
+            if set(group_selection) != {row.sales_invoice_item for row in kept_rows}:
+                frappe.throw(_("The selected return items do not match the original invoice."))
 
             return_doc.update_stock = 1
             return_doc.is_pos = 0
@@ -4403,8 +4728,11 @@ def _create_full_delivery_group_returns(data, selections):
             return_doc.remarks = _(
                 "Full delivery return for order {0}; source invoice {1}"
             ).format(parent.name, source_doc.name)
-            return_doc.insert()
-            return_doc.submit()
+            _validate_cod_receivables_amount(source_doc, parent, return_doc, calculate=True)
+            applications.append((source_doc, return_doc))
+
+        for source_doc, return_doc in applications:
+            _save_pos_credit_note(return_doc, application_source=source_doc, parent=parent)
             created_docs.append(return_doc)
 
         if not created_docs:
@@ -4443,6 +4771,14 @@ def create_sales_return(data):
     data = frappe._dict(data or {})
 
     mode = data.get("mode") or "against_invoice"
+    apply_to_original = bool(cint(data.get("apply_to_original_invoice")))
+    if apply_to_original and (
+        mode != "against_invoice"
+        or data.get("payments")
+        or cint(data.get("keep_as_credit"))
+        or data.get("customer_credit_note")
+    ):
+        frappe.throw(_("An application to the original invoice cannot include a cash refund or customer credit."))
     selections = data.get("items") or []
     if not selections:
         frappe.throw(_("Select at least one item to return."))
@@ -4467,8 +4803,12 @@ def create_sales_return(data):
         source_name = data.get("invoice")
         if not source_name:
             frappe.throw(_("Select the original invoice."))
-        source_doc = frappe.get_doc("Sales Invoice", source_name)
+        source_doc = frappe.get_doc("Sales Invoice", source_name, for_update=apply_to_original)
+        if apply_to_original:
+            _require_cod_receivables_return(source_doc)
         delivery_return_context = _is_pending_delivery_return(source_doc)
+        if delivery_return_context and not _supports_linked_paid_refund(source_doc):
+            _require_delivery_application(data)
         if delivery_return_request:
             from pharma_erp.pharma_erp.delivery_partial_return import REQUEST_DOCTYPE, RETURN_TYPE_PARTIAL
             if not frappe.db.exists(REQUEST_DOCTYPE, delivery_return_request):
@@ -4503,6 +4843,11 @@ def create_sales_return(data):
             for row in selections
             if row.get("source_item") and flt(row.get("qty")) > 0
         }
+        if apply_to_original and (
+            len(selected_map) != len(selections)
+            or any(row.get("source_invoice") not in (None, "", source_doc.name) for row in selections)
+        ):
+            frappe.throw(_("The selected return items do not match the original invoice."))
 
         # Delivery cancellation/return is a full operational reversal. Include
         # the configured delivery-fee line automatically so the original
@@ -4537,6 +4882,8 @@ def create_sales_return(data):
         return_doc.set("items", kept_rows)
         if not return_doc.items:
             frappe.throw(_("No valid return items were selected."))
+        if apply_to_original and set(selected_map) != {row.sales_invoice_item for row in kept_rows}:
+            frappe.throw(_("The selected return items do not match the original invoice."))
         return_doc.update_stock = 1
     elif mode == "without_invoice":
         reason = (data.get("reason") or "").strip()
@@ -4660,6 +5007,10 @@ def create_sales_return(data):
     refund_payments = data.get("payments") or []
     keep_as_credit = cint(data.get("keep_as_credit", 0))
     customer_credit_note = " ".join(str(data.get("customer_credit_note") or "").split()).strip()
+    if delivery_return_context and not apply_to_original and (
+        bool(refund_payments) == bool(keep_as_credit)
+    ):
+        frappe.throw(_("Choose either a refund payment or Customer Credit for this paid invoice."))
     if len(customer_credit_note) > 500:
         frappe.throw(_("Customer credit note cannot exceed 500 characters."))
 
@@ -4721,7 +5072,11 @@ def create_sales_return(data):
         return_doc.is_pos = 0
 
     try:
+        if apply_to_original:
+            _validate_cod_receivables_amount(source_doc, source_doc, return_doc, calculate=True)
         return_doc.insert()
+        if apply_to_original:
+            _validate_cod_receivables_amount(source_doc, source_doc, return_doc)
 
         if mode == "without_invoice":
             # ERPNext's calculated total is authoritative, including taxes

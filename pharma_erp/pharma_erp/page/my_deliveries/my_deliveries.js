@@ -48,7 +48,8 @@ class MyDeliveriesPage {
                         ${this.board_section("ready", "جاهز للاستلام")}
                         ${this.board_section("out", "خرج للتوصيل")}
                         ${this.board_section("returning", "راجع / عاد للصيدلية")}
-                        ${this.board_section("delivered", "تم التسليم اليوم")}
+                        ${this.board_section("delivered", "تم التسليم — العهدة مفتوحة")}
+                        ${this.board_section("cancelled", "تم إلغاء الأوردر — العهدة مفتوحة")}
                     </div>
                 </div>
             </div>
@@ -58,7 +59,7 @@ class MyDeliveriesPage {
 
     board_section(name, label) {
         return `
-            <section class="md-section ${name}">
+            <section class="md-section ${name}" ${name === "cancelled" ? "hidden" : ""}>
                 <div class="md-section-header">
                     <span>${label}</span>
                     <span class="md-count" data-count="${name}">0</span>
@@ -495,6 +496,12 @@ class MyDeliveriesPage {
                     fieldname: "collection_proof",
                     fieldtype: "Attach Image",
                     label: __("صورة التحويل / إيصال الدفع"),
+                    options: {
+                        make_attachments_public: false,
+                        allow_toggle_private: false,
+                        allow_web_link: false,
+                        allow_google_drive: false
+                    },
                     default: order.custom_driver_collection_proof || "",
                     depends_on: 'eval:doc.payment_method!="Cash"',
                     mandatory_depends_on: 'eval:doc.payment_method=="InstaPay" || doc.payment_method=="Mobile Wallet" || doc.payment_method=="Bank Transfer"',
@@ -911,6 +918,7 @@ class MyDeliveriesPage {
 
     get_group(order) {
         const status = order.custom_delivery_status || "";
+        if (status === "Cancelled") return "cancelled";
         const partialReturnRequest = order.partial_return_request || null;
         const requestStatus = partialReturnRequest?.status || "";
         const partialReturnOpen = Boolean(
@@ -928,7 +936,7 @@ class MyDeliveriesPage {
     }
 
     render() {
-        const groups = { ready: [], out: [], returning: [], delivered: [] };
+        const groups = { ready: [], out: [], returning: [], delivered: [], cancelled: [] };
         this.orders.forEach((order) => groups[this.get_group(order)].push(order));
 
         this.$main.find(".md-driver-name").text(this.employee.employee_name || this.employee.name);
@@ -1015,7 +1023,7 @@ class MyDeliveriesPage {
             ${this.summary_card("جاهز للاستلام", groups.ready.length)}
             ${this.summary_card("خارج للتوصيل", groups.out.length)}
             ${this.summary_card("راجع / عاد", groups.returning.length)}
-            ${this.summary_card("تم التسليم اليوم", groups.delivered.length)}
+            ${this.summary_card("تم التسليم — العهدة مفتوحة", groups.delivered.length)}
         `);
     }
 
@@ -1030,6 +1038,9 @@ class MyDeliveriesPage {
 
     render_column(groupName, orders) {
         const $column = this.$main.find(`.md-orders[data-column="${groupName}"]`);
+        if (groupName === "cancelled") {
+            $column.closest(".md-section").prop("hidden", !orders.length);
+        }
         this.$main.find(`.md-count[data-count="${groupName}"]`).text(orders.length);
         if (!orders.length) {
             $column.html(`<div class="md-empty">لا توجد أوردرات في هذه الحالة</div>`);
@@ -1040,6 +1051,9 @@ class MyDeliveriesPage {
 
     order_card(order) {
         const status = order.custom_delivery_status || "";
+        if (status === "Cancelled") {
+            return `<div class="md-order-card"><strong>${this.escape(order.name)}</strong></div>`;
+        }
         const addOnStatus = order.custom_add_on_order_status || "";
         const addOnNotes = order.custom_add_on_request_notes || "";
         const prepaidStatus = order.custom_prepaid_verification_status || "Not Declared";

@@ -8,6 +8,7 @@ from pharma_erp.pharma_erp.delivery_collection import (
     COLLECTION_PROOF_FIELD,
     create_collection_payment_entry,
     validate_collection_proof,
+    get_custody_collection_invoices,
 )
 
 from pharma_erp.pharma_erp import payment_card_management as shift_finance
@@ -42,6 +43,10 @@ from pharma_erp.pharma_erp.delivery_return_workflow import (
     mark_trip_departed,
     mark_trip_returned,
     reopen_returned_order_for_redelivery,
+)
+
+from pharma_erp.pharma_erp.delivery_custody import (
+    custody_write, lock_delivery_invoice, require_driver_invoice,
 )
 
 from pharma_erp.pharma_erp.delivery_attempt import (
@@ -146,27 +151,6 @@ def _require_collection_fields():
     missing = [fieldname for fieldname in required if not _has_field(fieldname)]
     if missing:
         frappe.throw(_("حقول تحصيل الدليفري غير مكتملة: {0}").format(", ".join(missing)))
-
-
-def _delivery_group_invoices(parent_invoice):
-    invoices = [parent_invoice]
-    if not _has_field(ADD_ON_PARENT_FIELD):
-        return invoices
-
-    add_on_names = frappe.get_all(
-        "Sales Invoice",
-        filters={
-            "docstatus": 1,
-            "is_return": 0,
-            ADD_ON_PARENT_FIELD: parent_invoice.name,
-        },
-        pluck="name",
-        order_by="creation asc",
-        limit_page_length=500,
-    )
-    for name in add_on_names:
-        invoices.append(frappe.get_doc("Sales Invoice", name))
-    return invoices
 
 
 def _resolve_collection_mode_of_payment(customer_method):
@@ -839,14 +823,14 @@ def _sync_add_on_driver(parent_invoice, employee):
         add_on.save(ignore_permissions=True)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def assign_delivery_driver(invoice_name, employee):
     if not invoice_name:
         frappe.throw(_("رقم الفاتورة مطلوب."))
     if not employee:
         frappe.throw(_("برجاء اختيار الطيار."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name)
     invoice.check_permission("write")
 
     if invoice.docstatus != 1:
@@ -899,8 +883,9 @@ def assign_delivery_driver(invoice_name, employee):
             invoice.get("custom_delivery_shift")
             or invoice.get("custom_pharmacy_shift")
         )
-    invoice.save()
-    _sync_add_on_driver(invoice.name, employee)
+    with custody_write():
+        invoice.save()
+        _sync_add_on_driver(invoice.name, employee)
 
     return {
         "invoice_name": invoice.name,
@@ -1057,7 +1042,7 @@ def cancel_manager_add_on_request(invoice_name, reason=None):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def register_prepaid_payment(
     invoice_name,
     amount,
@@ -1068,7 +1053,7 @@ def register_prepaid_payment(
     _validate_management_access()
     _require_prepaid_fields()
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name)
     invoice.check_permission("write")
     _validate_prepaid_invoice(invoice)
 
@@ -1122,12 +1107,12 @@ def register_prepaid_payment(
     return _prepaid_result(invoice.name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def confirm_prepaid_payment(invoice_name):
     _validate_management_access()
     _require_prepaid_fields()
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name)
     invoice.check_permission("write")
     _validate_prepaid_invoice(invoice)
 
@@ -1191,12 +1176,12 @@ def confirm_prepaid_payment(invoice_name):
     return _prepaid_result(invoice.name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def reject_prepaid_payment(invoice_name, reason=None):
     _validate_management_access()
     _require_prepaid_fields()
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name)
     invoice.check_permission("write")
     _validate_prepaid_invoice(invoice)
 
@@ -1223,7 +1208,7 @@ def reject_prepaid_payment(invoice_name, reason=None):
     return _prepaid_result(invoice.name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def confirm_delivery_collection(
     invoice_name,
     confirmed_amount=None,
@@ -1233,8 +1218,9 @@ def confirm_delivery_collection(
     _validate_management_access()
     _require_collection_fields()
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name, allow_review=True)
     invoice.check_permission("write")
+    require_driver_invoice(invoice, invoice.get("custom_delivery_boy"), for_update=True)
     if invoice.docstatus != 1 or invoice.get("custom_order_type") != "Home Delivery":
         frappe.throw(_("الفاتورة المحددة ليست أوردر دليفري معتمد."))
     if _has_field(ADD_ON_CHECK_FIELD) and cint(invoice.get(ADD_ON_CHECK_FIELD)):
@@ -1249,7 +1235,7 @@ def confirm_delivery_collection(
     if amount <= 0:
         frappe.throw(_("المبلغ المؤكد يجب أن يكون أكبر من صفر."))
 
-    group_invoices = _delivery_group_invoices(invoice)
+    group_invoices = get_custody_collection_invoices(invoice)
     expected_amount = flt(
         sum(flt(group_invoice.outstanding_amount) for group_invoice in group_invoices),
         6,
@@ -1356,13 +1342,14 @@ def confirm_delivery_collection(
     return _collection_result(invoice.name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def reject_delivery_collection(invoice_name, reason):
     _validate_management_access()
     _require_collection_fields()
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name, allow_review=True)
     invoice.check_permission("write")
+    require_driver_invoice(invoice, invoice.get("custom_delivery_boy"), for_update=True)
     if invoice.get("custom_collection_verification_status") != "Awaiting Confirmation":
         frappe.throw(_("لا يوجد تحصيل في انتظار الاعتراض."))
 
@@ -1413,15 +1400,16 @@ def create_manager_partial_return_request(invoice_name, items, reason, notes=Non
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def confirm_delivery_return_received(invoice_name):
     """Persist the manager's physical receipt confirmation before POS return."""
     _validate_management_access()
     if not invoice_name:
         frappe.throw(_("رقم الفاتورة مطلوب."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name, allow_review=True)
     invoice.check_permission("write")
+    require_driver_invoice(invoice, invoice.get("custom_delivery_boy"), for_update=True)
     if invoice.docstatus != 1 or cint(invoice.get("is_return")):
         frappe.throw(_("الفاتورة الأصلية غير صالحة لإنشاء مرتجع."))
     if invoice.get("custom_order_type") != "Home Delivery":
@@ -1453,9 +1441,12 @@ def confirm_delivery_return_received(invoice_name):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_delivery_return_credit_note(invoice_name):
     _validate_management_access()
+    invoice = lock_delivery_invoice(invoice_name, allow_review=True)
+    invoice.check_permission("write")
+    require_driver_invoice(invoice, invoice.get("custom_delivery_boy"), for_update=True)
     return_doc = create_return_credit_note(invoice_name)
     return {
         "invoice_name": invoice_name,
@@ -1464,31 +1455,36 @@ def create_delivery_return_credit_note(invoice_name):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def complete_delivery_return(invoice_name):
     _validate_management_access()
+    invoice = lock_delivery_invoice(invoice_name, allow_review=True)
+    invoice.check_permission("write")
+    require_driver_invoice(invoice, invoice.get("custom_delivery_boy"), for_update=True)
     partial_request = get_active_request(invoice_name)
     if partial_request and partial_request.return_type == RETURN_TYPE_PARTIAL:
         return complete_partial_return_request(invoice_name, partial_request.name)
     return complete_return_review(invoice_name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def redeliver_returned_order(invoice_name, notes=None):
     """Cancel an unposted return request and prepare the same order for retry."""
     _validate_management_access()
     if not invoice_name:
         frappe.throw(_("رقم الفاتورة مطلوب."))
+    invoice = lock_delivery_invoice(invoice_name)
+    invoice.check_permission("write")
+    require_driver_invoice(invoice, invoice.get("custom_delivery_boy"), for_update=True)
     result = reopen_returned_order_for_redelivery(
         invoice_name=invoice_name,
         notes=notes,
         actor=frappe.session.user,
     )
-    frappe.db.commit()
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_delivery_trip(
     invoice_names,
     vehicle=None,
@@ -1504,7 +1500,7 @@ def create_delivery_trip(
     )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def start_delivery_trip(trip_name):
     _validate_management_access()
     result = start_trip(trip_name)
@@ -1512,7 +1508,7 @@ def start_delivery_trip(trip_name):
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def return_delivery_trip(trip_name):
     _validate_management_access()
     result = return_trip_to_pharmacy(trip_name)
@@ -1520,15 +1516,16 @@ def return_delivery_trip(trip_name):
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_delivery_status(invoice_name, new_status):
     if not invoice_name:
         frappe.throw(_("رقم الفاتورة مطلوب."))
     if not new_status:
         frappe.throw(_("الحالة الجديدة مطلوبة."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = lock_delivery_invoice(invoice_name, allow_review=True)
     invoice.check_permission("write")
+    require_driver_invoice(invoice, invoice.get("custom_delivery_boy"), for_update=True)
 
     if invoice.docstatus != 1:
         frappe.throw(_("لا يمكن تحديث حالة فاتورة غير معتمدة."))
@@ -1585,7 +1582,7 @@ def update_delivery_status(invoice_name, new_status):
         }
 
     group_outstanding = flt(
-        sum(flt(group_invoice.outstanding_amount) for group_invoice in _delivery_group_invoices(invoice)),
+        sum(flt(group_invoice.outstanding_amount) for group_invoice in get_custody_collection_invoices(invoice)),
         6,
     )
     group_outstanding = adjusted_expected_collection(invoice, group_outstanding)

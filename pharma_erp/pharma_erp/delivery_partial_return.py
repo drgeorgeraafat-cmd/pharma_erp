@@ -1011,8 +1011,8 @@ def request_summary(request):
         ],
     }
 
-def annotate_orders(orders):
-    """Attach request details and repair stale linked workflow states."""
+def annotate_orders(orders, *, repair=True):
+    """Attach request details, repairing stale workflow states when requested."""
     for order in orders or []:
         request_name = order.get(INVOICE_ACTIVE_REQUEST) or ""
         if not request_name or not frappe.db.exists(REQUEST_DOCTYPE, request_name):
@@ -1020,6 +1020,9 @@ def annotate_orders(orders):
             continue
 
         request = frappe.get_doc(REQUEST_DOCTYPE, request_name)
+        if not repair:
+            order["partial_return_request"] = request_summary(request)
+            continue
         driver_status = str(order.get(INVOICE_DRIVER_RETURN_STATUS) or "").strip()
         invoice_return_status = str(order.get(INVOICE_RETURN_STATUS) or "").strip()
 

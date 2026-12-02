@@ -211,6 +211,25 @@ class ControlledDeliveryPaymentEntry(PaymentEntry):
                 )
 
 
+def get_custody_collection_invoices(parent_invoice):
+    """Lock the submitted order group and require a consistent cycle before posting."""
+    from pharma_erp.pharma_erp.delivery_custody import PARENT_INVOICE_FIELD, require_driver_invoice
+
+    employee = parent_invoice.get("custom_delivery_boy")
+    require_driver_invoice(parent_invoice, employee, for_update=True)
+    names = frappe.db.get_values(
+        "Sales Invoice",
+        {"docstatus": 1, "is_return": 0, PARENT_INVOICE_FIELD: parent_invoice.name},
+        "name", pluck=True, order_by="creation asc", for_update=True,
+    )
+    invoices = [parent_invoice]
+    for name in names:
+        invoice = frappe.get_doc("Sales Invoice", name, for_update=True)
+        require_driver_invoice(invoice, employee, for_update=True)
+        invoices.append(invoice)
+    return invoices
+
+
 def validate_collection_proof(payment_method, proof_url, invoice_name=None):
     """Validate and link a driver's transfer/receipt image.
 
@@ -227,43 +246,33 @@ def validate_collection_proof(payment_method, proof_url, invoice_name=None):
     if not proof_url:
         return ""
 
-    file_row = frappe.db.get_value(
-        "File",
-        {"file_url": proof_url},
-        [
-            "name",
-            "file_name",
-            "attached_to_doctype",
-            "attached_to_name",
-        ],
-        as_dict=True,
+    fields = ["name", "file_name", "attached_to_doctype", "attached_to_name", "owner", "is_private"]
+    candidates = frappe.db.get_values(
+        "File", {"file_url": proof_url}, fields, as_dict=True, for_update=True,
     )
+    file_row = next((row for row in candidates if invoice_name
+                     and row.attached_to_doctype == "Sales Invoice"
+                     and row.attached_to_name == invoice_name), None)
     if not file_row:
-        frappe.throw(_("صورة التحويل المرفوعة غير موجودة. أعد تصويرها ورفعها."))
+        # A fresh proof comes from the dialog as a private, unattached upload.
+        if any(row.attached_to_doctype for row in candidates):
+            frappe.throw(_("صورة التحويل مرتبطة بمستند آخر. ارفع صورة جديدة."))
+        file_row = next((row for row in candidates
+                         if row.owner == frappe.session.user and row.is_private), None)
+    if not file_row:
+        frappe.throw(_("Upload a new private proof image from this session."), frappe.PermissionError)
 
     suffix = Path(str(file_row.file_name or proof_url)).suffix.lower()
     if suffix not in COLLECTION_PROOF_IMAGE_EXTENSIONS:
         frappe.throw(_("إثبات التحصيل يجب أن يكون صورة."))
 
-    if invoice_name:
-        attached_doctype = str(file_row.attached_to_doctype or "").strip()
-        attached_name = str(file_row.attached_to_name or "").strip()
-        if attached_doctype and (
-            attached_doctype != "Sales Invoice" or attached_name != invoice_name
-        ):
-            frappe.throw(_("صورة التحويل مرتبطة بمستند آخر. ارفع صورة جديدة."))
-
-        if not attached_doctype:
-            frappe.db.set_value(
-                "File",
-                file_row.name,
-                {
-                    "attached_to_doctype": "Sales Invoice",
-                    "attached_to_name": invoice_name,
-                    "attached_to_field": COLLECTION_PROOF_FIELD,
-                },
-                update_modified=False,
-            )
+    if invoice_name and not file_row.attached_to_doctype:
+        frappe.db.set_value(
+            "File", file_row.name,
+            {"attached_to_doctype": "Sales Invoice", "attached_to_name": invoice_name,
+             "attached_to_field": COLLECTION_PROOF_FIELD},
+            update_modified=False,
+        )
 
     return proof_url
 

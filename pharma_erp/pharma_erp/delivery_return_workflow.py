@@ -3,6 +3,7 @@ from frappe import _
 from frappe.utils import cint, flt, get_datetime, now_datetime, time_diff_in_seconds
 
 from pharma_erp.pharma_erp.delivery_collection import COLLECTION_PROOF_FIELD
+from pharma_erp.pharma_erp.delivery_custody import effective_shift
 
 
 DRIVER_RETURN_STATUS_FIELD = "custom_driver_return_status"
@@ -42,6 +43,11 @@ RETURN_REASONS = {
     "Wrong Address": "Wrong Address",
     "Payment Problem": "Payment Problem",
     "Other": "Other",
+}
+
+RETURN_ATTEMPT_OUTCOMES = {
+    **RETURN_REASONS,
+    "Customer Cancelled Order": "Cancelled",
 }
 
 
@@ -260,7 +266,7 @@ def mark_trip_departed(trip_name):
     return updated
 
 
-def _close_attempt_for_return(invoice, reason, notes):
+def _close_attempt_for_return(invoice, reason, notes, now):
     if not frappe.db.exists("DocType", "Delivery Attempt"):
         return ""
     attempt_name = invoice.get(CURRENT_ATTEMPT_FIELD) if _has_field("Sales Invoice", CURRENT_ATTEMPT_FIELD) else ""
@@ -268,12 +274,15 @@ def _close_attempt_for_return(invoice, reason, notes):
         return ""
 
     attempt = frappe.get_doc("Delivery Attempt", attempt_name)
-    now = now_datetime()
     departure = attempt.get("departure_time") or invoice.get("custom_departure_time")
     return_started = attempt.get("return_started_at") or now
 
     _set_select_if_allowed(attempt, "attempt_status", "Returned to Pharmacy", fallback="Failed")
-    _set_select_if_allowed(attempt, "attempt_outcome", "Failed", fallback="Pending")
+    _set_select_if_allowed(
+        attempt, "attempt_outcome",
+        RETURN_ATTEMPT_OUTCOMES.get(reason, "Delivery Failed"),
+        fallback="Delivery Failed",
+    )
     _set_select_if_allowed(attempt, "delivery_issue", reason, fallback="Other")
     _set_if_field(attempt, "issue_reason", notes or reason)
     _set_if_field(attempt, "returned_to_pharmacy_at", now)
@@ -405,9 +414,63 @@ def request_customer_return(invoice, reason, notes=None, actor=None):
     }
 
 
+def _sync_full_return_request_arrival(invoice, arrived_at):
+    from pharma_erp.pharma_erp.delivery_partial_return import (
+        REQUEST_DOCTYPE,
+        RETURN_TYPE_FULL,
+        STATUS_AWAITING_REVIEW,
+        STATUS_RETURNED,
+        STATUS_RETURNING,
+    )
+
+    request_name = invoice.get(ACTIVE_RETURN_REQUEST_FIELD)
+    if (invoice.get(RETURN_TYPE_FIELD) != RETURN_TYPE_FULL or not request_name
+            or not frappe.db.exists("DocType", REQUEST_DOCTYPE)):
+        return
+
+    request = frappe.db.get_value(
+        REQUEST_DOCTYPE,
+        {
+            "name": request_name,
+            "sales_invoice": invoice.name,
+            "company": invoice.company,
+            "delivery_shift": effective_shift(invoice),
+            "delivery_boy": invoice.get("custom_delivery_boy"),
+            "return_type": RETURN_TYPE_FULL,
+        },
+        ["status", "driver_returned_at"],
+        as_dict=True,
+        for_update=True,
+    )
+    if not request or request.status not in {STATUS_RETURNING, STATUS_RETURNED, STATUS_AWAITING_REVIEW}:
+        return
+    if request.driver_returned_at:
+        if get_datetime(request.driver_returned_at) != arrived_at or request.status == STATUS_AWAITING_REVIEW:
+            return
+
+    frappe.db.set_value(REQUEST_DOCTYPE, request_name, {
+        "status": STATUS_AWAITING_REVIEW,
+        "driver_returned_at": arrived_at,
+    })
+
+
+def _full_return_arrival_recorded(invoice):
+    from pharma_erp.pharma_erp.delivery_partial_return import RETURN_TYPE_FULL
+
+    return (
+        invoice.get(RETURN_TYPE_FIELD) == RETURN_TYPE_FULL
+        and invoice.get("custom_delivery_status") == DELIVERY_RETURNED
+        and invoice.get(DRIVER_RETURN_STATUS_FIELD) == DRIVER_RETURNED
+        and bool(invoice.get(DRIVER_RETURNED_AT_FIELD))
+    )
+
+
 def mark_invoice_returned(invoice, save=True):
     if isinstance(invoice, str):
         invoice = frappe.get_doc("Sales Invoice", invoice)
+    if _full_return_arrival_recorded(invoice):
+        return invoice
+
     now = now_datetime()
     delivery_status = str(invoice.get("custom_delivery_status") or "").strip()
     return_status = str(invoice.get(RETURN_STATUS_FIELD) or "").strip()
@@ -418,9 +481,10 @@ def mark_invoice_returned(invoice, save=True):
     if delivery_status == DELIVERY_RETURNING or return_status == RETURN_RETURNING:
         reason = invoice.get(RETURN_REASON_FIELD) or "Other"
         notes = invoice.get(RETURN_NOTES_FIELD) or ""
-        _close_attempt_for_return(invoice, reason, notes)
+        _close_attempt_for_return(invoice, reason, notes, now)
         invoice.custom_delivery_status = DELIVERY_RETURNED
         _set_if_field(invoice, RETURN_STATUS_FIELD, RETURN_AWAITING_REVIEW)
+        _sync_full_return_request_arrival(invoice, now)
     elif delivery_status == "Delivered":
         # The remaining items are delivered, but the driver may still be
         # carrying a partial return. Move that request to manager review when
@@ -456,7 +520,7 @@ def mark_trip_returned(trip_name):
         if status in {"Delivered", DELIVERY_RETURNING, DELIVERY_RETURNED}:
             if status != DELIVERY_RETURNED:
                 mark_invoice_returned(invoice, save=True)
-            else:
+            elif not _full_return_arrival_recorded(invoice):
                 _set_if_field(invoice, DRIVER_RETURN_STATUS_FIELD, DRIVER_RETURNED)
                 _set_if_field(invoice, DRIVER_RETURNED_AT_FIELD, now_datetime())
                 invoice.flags.ignore_validate_update_after_submit = True

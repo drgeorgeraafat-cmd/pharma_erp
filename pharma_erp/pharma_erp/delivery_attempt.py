@@ -545,6 +545,12 @@ def cancel_add_on_request(parent_invoice, reason=None, actor=None):
 
 
 def finish_return_to_pharmacy(parent_invoice):
+    from pharma_erp.pharma_erp.delivery_return_workflow import (
+        DRIVER_RETURNED,
+        DRIVER_RETURNED_AT_FIELD,
+        DRIVER_RETURN_STATUS_FIELD,
+    )
+
     add_on_status = (
         parent_invoice.get(ADD_ON_STATUS_FIELD)
         if sales_invoice_has(ADD_ON_STATUS_FIELD)
@@ -572,6 +578,8 @@ def finish_return_to_pharmacy(parent_invoice):
 
     set_invoice_value(parent_invoice, CURRENT_ATTEMPT_FIELD, "")
     set_invoice_value(parent_invoice, ADD_ON_STATUS_FIELD, "Returned to Pharmacy")
+    set_invoice_value(parent_invoice, DRIVER_RETURN_STATUS_FIELD, DRIVER_RETURNED)
+    set_invoice_value(parent_invoice, DRIVER_RETURNED_AT_FIELD, now)
     parent_invoice.custom_delivery_status = "Ready for Delivery"
 
     return frappe._dict(

@@ -1,11 +1,12 @@
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, getdate, now_datetime, nowdate
+from frappe.utils import cint, flt, now_datetime
 
 from pharma_erp.pharma_erp.delivery_collection import (
     COLLECTION_PROOF_FIELD,
     create_collection_payment_entry,
     validate_collection_proof,
+    get_custody_collection_invoices,
 )
 
 from pharma_erp.pharma_erp.delivery_partial_return import (
@@ -20,7 +21,13 @@ from pharma_erp.pharma_erp.delivery_partial_return import (
     get_partial_return_items,
 )
 
+from pharma_erp.pharma_erp.delivery_custody import (
+    invoice_in_open_custody, lock_delivery_invoice, lock_shift, require_driver_invoice,
+    require_driver_trip,
+)
+
 from pharma_erp.pharma_erp.delivery_return_workflow import (
+    DELIVERY_CANCELLED,
     DRIVER_RETURNED,
     DRIVER_RETURN_STATUS_FIELD,
     DRIVER_RETURNED_AT_FIELD,
@@ -228,47 +235,8 @@ def get_my_delivery_card_terminals(
     _validate_page_access()
     employee = _get_current_employee()
 
-    invoice = frappe.db.get_value(
-        "Sales Invoice",
-        invoice_name,
-        [
-            "company",
-            "custom_delivery_boy",
-        ],
-        as_dict=True,
-    )
-
-    if not invoice:
-        frappe.throw(_("الفاتورة غير موجودة."))
-
-    if (
-        "System Manager"
-        not in frappe.get_roles(
-            frappe.session.user
-        )
-        and (
-            not employee
-            or invoice.custom_delivery_boy
-            != employee.name
-        )
-    ):
-        frappe.throw(
-            _("هذا الأوردر غير مخصص لك."),
-            frappe.PermissionError,
-        )
-
-    return _enabled_card_terminals(
-        invoice.company
-    )
-
-
-def _is_delivered_today(order):
-    delivery_date = None
-    if order.custom_delivery_time:
-        delivery_date = getdate(order.custom_delivery_time)
-    elif order.posting_date:
-        delivery_date = getdate(order.posting_date)
-    return delivery_date == getdate(nowdate())
+    invoice = _custody_invoice(invoice_name, employee.name if employee else None)
+    return _enabled_card_terminals(invoice.company)
 
 
 def _remove_add_on_rows(rows):
@@ -277,30 +245,9 @@ def _remove_add_on_rows(rows):
     return [row for row in rows if not cint(row.get(ADD_ON_CHECK_FIELD))]
 
 
-def _delivery_group_invoices(parent_invoice):
-    invoices = [parent_invoice]
-    if not _has_field(ADD_ON_PARENT_FIELD):
-        return invoices
-
-    add_on_names = frappe.get_all(
-        "Sales Invoice",
-        filters={
-            "docstatus": 1,
-            "is_return": 0,
-            ADD_ON_PARENT_FIELD: parent_invoice.name,
-        },
-        pluck="name",
-        order_by="creation asc",
-        limit_page_length=500,
-    )
-    for name in add_on_names:
-        invoices.append(frappe.get_doc("Sales Invoice", name))
-    return invoices
-
-
 def _delivery_group_outstanding(parent_invoice):
     return flt(
-        sum(flt(invoice.outstanding_amount) for invoice in _delivery_group_invoices(parent_invoice)),
+        sum(flt(invoice.outstanding_amount) for invoice in get_custody_collection_invoices(parent_invoice)),
         6,
     )
 
@@ -345,6 +292,7 @@ def _attach_add_on_totals(orders):
                 ADD_ON_PARENT_FIELD,
                 "grand_total",
                 "outstanding_amount",
+                "custom_delivery_settlement",
             ],
             order_by="creation asc",
             limit_page_length=500,
@@ -353,7 +301,10 @@ def _attach_add_on_totals(orders):
             add_ons_by_parent.setdefault(row.get(ADD_ON_PARENT_FIELD), []).append(row)
 
     for order in orders:
-        add_ons = add_ons_by_parent.get(order.name, [])
+        add_ons = [
+            row for row in add_ons_by_parent.get(order.name, [])
+            if row.custom_delivery_settlement == order.custom_delivery_settlement
+        ]
         order["add_on_count"] = len(add_ons)
         order["add_on_invoices"] = [row.name for row in add_ons]
         order["group_grand_total"] = flt(
@@ -383,58 +334,41 @@ def get_my_deliveries():
             ),
         }
 
-    active_orders = frappe.get_all(
+    fields = _order_fields()
+    for field in ("docstatus", "is_return", "custom_order_type", "custom_delivery_settlement",
+                  "custom_delivery_shift", "custom_pharmacy_shift", "custom_pharmacy_branch"):
+        if field not in fields:
+            fields.append(field)
+    cycles = frappe.get_all(
+        "Delivery Settlement",
+        filters={"delivery_boy": employee.name, "docstatus": 0,
+                 "settlement_status": ["in", ["Open", "Partial Handover"]]},
+        pluck="name",
+    )
+    candidates = frappe.get_all(
         "Sales Invoice",
         filters={
-            "docstatus": 1,
-            "is_return": 0,
-            "custom_order_type": "Home Delivery",
-            "custom_delivery_boy": employee.name,
-            "custom_delivery_status": [
-                "in",
-                [
-                    "Ready for Delivery",
-                    "Out for Delivery",
-                    "Returning to Pharmacy",
-                    "Returned to Pharmacy",
-                ],
-            ],
+            "docstatus": 1, "is_return": 0, "custom_order_type": "Home Delivery",
+            "custom_delivery_boy": employee.name, "custom_delivery_settlement": ["in", cycles],
+            "custom_delivery_status": ["in", [
+                "Ready for Delivery", "Out for Delivery", "Returning to Pharmacy",
+                "Returned to Pharmacy", "Delivered", DELIVERY_CANCELLED,
+            ]],
         },
-        fields=_order_fields(),
+        fields=fields,
         order_by="creation desc",
-        limit_page_length=300,
-    )
-    active_orders = _remove_add_on_rows(active_orders)
-
-    recent_delivered = frappe.get_all(
-        "Sales Invoice",
-        filters={
-            "docstatus": 1,
-            "is_return": 0,
-            "custom_order_type": "Home Delivery",
-            "custom_delivery_boy": employee.name,
-            "custom_delivery_status": "Delivered",
-        },
-        fields=_order_fields(),
-        order_by="custom_delivery_time desc, creation desc",
-        limit_page_length=200,
-    )
-    recent_delivered = _remove_add_on_rows(recent_delivered)
-    delivered_today = [row for row in recent_delivered if _is_delivered_today(row)]
-
-    orders = active_orders + delivered_today
-    _attach_add_on_totals(orders)
-    annotate_partial_return_orders(orders)
-    order_trips = annotate_orders_with_trips(orders)
-    employee_trips = get_employee_trip_summaries(employee.name, include_completed_today=True)
-    trips_by_name = {trip.name: trip for trip in order_trips}
-    for trip in employee_trips:
-        trips_by_name[trip.name] = trip
-    trips = sorted(
-        trips_by_name.values(),
-        key=lambda trip: str(trip.get("creation") or ""),
-        reverse=True,
-    )
+    ) if cycles else []
+    orders = _remove_add_on_rows([row for row in candidates if invoice_in_open_custody(row, employee.name)])
+    operational_orders = [row for row in orders if row.custom_delivery_status != DELIVERY_CANCELLED]
+    _attach_add_on_totals(operational_orders)
+    annotate_partial_return_orders(operational_orders, repair=False)
+    # Trip payloads contain all stops, so authorize the whole trip before returning it.
+    trips = get_employee_trip_summaries(employee.name, invoice_names=[row.name for row in operational_orders])
+    cancelled = {row.name for row in orders if row.custom_delivery_status == DELIVERY_CANCELLED}
+    for trip in trips:
+        if cancelled.intersection(trip.invoice_names):
+            trip["can_start"] = False
+    annotate_orders_with_trips(operational_orders, summaries=trips)
 
     orders.sort(
         key=lambda order: str(
@@ -448,18 +382,58 @@ def get_my_deliveries():
 
     return {
         "employee": employee,
-        "orders": orders,
+        "orders": [
+            {"name": order.name, "custom_delivery_status": DELIVERY_CANCELLED}
+            if order.custom_delivery_status == DELIVERY_CANCELLED else order
+            for order in orders
+        ],
         "trips": trips,
         "message": "",
     }
 
 
-@frappe.whitelist()
+def _require_actionable_order(delivery_status):
+    if delivery_status == DELIVERY_CANCELLED:
+        frappe.throw(_("الأوردر ملغي ولا يسمح بتنفيذ إجراءات التوصيل عليه."), frappe.PermissionError)
+
+
+def _custody_invoice(invoice_name, employee, *, for_update=False):
+    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    require_driver_invoice(invoice, employee)
+    if for_update:
+        invoice = lock_delivery_invoice(invoice_name, allow_review=True)
+        require_driver_invoice(invoice, employee, for_update=True)
+        _require_actionable_order(invoice.get("custom_delivery_status"))
+    return invoice
+
+
+def _lock_driver_trip(trip_name, employee, *, starting=False):
+    trip = frappe.get_doc("Delivery Trip", trip_name)
+    require_driver_trip(trip, employee)
+    lock_shift(trip.get("custom_shift_reference"), allow_review=True)
+    trip = frappe.get_doc("Delivery Trip", trip_name, for_update=True)
+    require_driver_trip(trip, employee, for_update=True)
+    cancelled_stops = [
+        stop for stop in trip.delivery_stops
+        if frappe.db.get_value(
+            "Sales Invoice", stop.get("custom_parent_delivery_invoice"), "custom_delivery_status",
+            for_update=True,
+        ) == DELIVERY_CANCELLED
+    ]
+    if cancelled_stops and (
+        starting or len(cancelled_stops) == len(trip.delivery_stops)
+        or any(stop.get("custom_stop_status") == "Returning for Add-on" for stop in cancelled_stops)
+    ):
+        _require_actionable_order(DELIVERY_CANCELLED)
+
+
+@frappe.whitelist(methods=["POST"])
 def start_my_delivery_trip(trip_name):
     _validate_page_access()
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
+    _lock_driver_trip(trip_name, employee.name, starting=True)
     result = start_trip(
         trip_name,
         employee=employee.name,
@@ -469,18 +443,19 @@ def start_my_delivery_trip(trip_name):
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def return_my_delivery_trip(trip_name):
     _validate_page_access()
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
+    _lock_driver_trip(trip_name, employee.name)
     result = return_trip_to_pharmacy(trip_name, employee=employee.name)
     mark_trip_returned(trip_name)
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_my_delivery_status(invoice_name, new_status):
     _validate_page_access()
     employee = _get_current_employee()
@@ -492,7 +467,7 @@ def update_my_delivery_status(invoice_name, new_status):
     if not new_status:
         frappe.throw(_("الحالة الجديدة مطلوبة."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name, for_update=True)
     if invoice.docstatus != 1:
         frappe.throw(_("لا يمكن تحديث أوردر غير معتمد."))
     if invoice.custom_order_type != "Home Delivery":
@@ -581,7 +556,7 @@ def update_my_delivery_status(invoice_name, new_status):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def declare_my_delivery_collection(
     invoice_name,
     payment_method,
@@ -598,7 +573,7 @@ def declare_my_delivery_collection(
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name, for_update=True)
     if invoice.docstatus != 1 or invoice.custom_order_type != "Home Delivery":
         frappe.throw(_("الأوردر المحدد غير صالح للدليفري."))
     if invoice.custom_delivery_boy != employee.name:
@@ -615,7 +590,7 @@ def declare_my_delivery_collection(
     if payment_method not in allowed_methods:
         frappe.throw(_("طريقة دفع العميل غير صحيحة."))
 
-    group_invoices = _delivery_group_invoices(invoice)
+    group_invoices = get_custody_collection_invoices(invoice)
     expected_amount = flt(
         sum(flt(group_invoice.outstanding_amount) for group_invoice in group_invoices),
         6,
@@ -792,19 +767,20 @@ def get_my_partial_return_items(invoice_name):
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name)
+    _require_actionable_order(invoice.get("custom_delivery_status"))
     if invoice.custom_delivery_boy != employee.name:
         frappe.throw(_("هذا الأوردر غير مخصص لك."), frappe.PermissionError)
     return get_partial_return_items(invoice_name)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def request_my_partial_return(invoice_name, items, reason, notes=None):
     _validate_page_access()
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name, for_update=True)
     if invoice.custom_delivery_boy != employee.name:
         frappe.throw(_("هذا الأوردر غير مخصص لك."), frappe.PermissionError)
     return create_partial_return_request(
@@ -816,14 +792,14 @@ def request_my_partial_return(invoice_name, items, reason, notes=None):
     )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def request_my_customer_return(invoice_name, reason, notes=None):
     _validate_page_access()
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name, for_update=True)
     if invoice.custom_delivery_boy != employee.name:
         frappe.throw(_("هذا الأوردر غير مخصص لك."), frappe.PermissionError)
 
@@ -835,14 +811,14 @@ def request_my_customer_return(invoice_name, reason, notes=None):
     )
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def mark_my_driver_returned(invoice_name):
     _validate_page_access()
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name, for_update=True)
     if invoice.docstatus != 1 or invoice.custom_order_type != "Home Delivery":
         frappe.throw(_("الأوردر المحدد غير صالح للدليفري."))
     if invoice.custom_delivery_boy != employee.name:
@@ -866,14 +842,14 @@ def mark_my_driver_returned(invoice_name):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def request_my_add_on_return(invoice_name, notes):
     _validate_page_access()
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name, for_update=True)
     if invoice.docstatus != 1 or invoice.custom_order_type != "Home Delivery":
         frappe.throw(_("الأوردر المحدد غير صالح للدليفري."))
     if invoice.custom_delivery_boy != employee.name:
@@ -896,14 +872,14 @@ def request_my_add_on_return(invoice_name, notes):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def mark_my_returned_to_pharmacy(invoice_name):
     _validate_page_access()
     employee = _get_current_employee()
     if not employee:
         frappe.throw(_("المستخدم الحالي غير مربوط بموظف نشط."))
 
-    invoice = frappe.get_doc("Sales Invoice", invoice_name)
+    invoice = _custody_invoice(invoice_name, employee.name, for_update=True)
     if invoice.docstatus != 1 or invoice.custom_order_type != "Home Delivery":
         frappe.throw(_("الأوردر المحدد غير صالح للدليفري."))
     if invoice.custom_delivery_boy != employee.name:

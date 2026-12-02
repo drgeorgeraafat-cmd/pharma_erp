@@ -430,7 +430,11 @@ class DeliveryManagementPage {
     update_selection_ui() {
         const count = this.selectedOrders.size;
         this.$main.find(".dm-selected-count").text(`تم تحديد ${count}`);
-        this.$main.find(".dm-create-trip").prop("disabled", count === 0);
+        const selected = this.orders.filter((order) => this.selectedOrders.has(order.name));
+        const driver = selected[0]?.custom_delivery_boy;
+        const eligible = Boolean(driver && selected.length === count
+            && selected.every((order) => order.custom_delivery_boy === driver));
+        this.$main.find(".dm-create-trip").toggle(eligible).prop("disabled", !eligible);
     }
 
     open_create_trip_dialog() {
@@ -499,33 +503,19 @@ class DeliveryManagementPage {
                     read_only: 1
                 },
                 {
-                    fieldname: "vehicle",
-                    fieldtype: "Link",
-                    options: "Vehicle",
-                    label: __("Vehicle"),
-                    default: this.tripDefaults.vehicle || "CURE-DELIVERY-VEHICLE",
-                    reqd: 1
-                },
-                {
-                    fieldname: "delivery_method",
-                    fieldtype: "Select",
-                    label: __("طريقة التوصيل"),
-                    options: "Motorcycle\nCar\nBicycle\nWalking\nOther",
-                    default: this.tripDefaults.delivery_method || "Motorcycle",
-                    reqd: 1
-                },
-                {
-                    fieldname: "shift_reference",
-                    fieldtype: "Link",
-                    options: "Pharmacy Shift Closing",
-                    label: __("الشيفت المفتوح حاليًا"),
-                    default: currentShift,
-                    read_only: 1,
-                    reqd: 1
+                    fieldname: "trip_context",
+                    fieldtype: "HTML",
+                    options: `<p><strong>${__("الشيفت")}</strong> ${frappe.utils.escape_html(currentShift)}</p>
+                        <p><strong>${__("المطلوب تحصيله")}</strong> ${format_currency(
+                            selected.reduce((total, order) => total + flt(
+                                order.partial_return_request?.remaining_collectible
+                                ?? order.group_outstanding_amount ?? order.outstanding_amount
+                            ), 0), "EGP"
+                        )}</p>`
                 }
             ],
             primary_action_label: __("إنشاء الرحلة"),
-            primary_action: (values) => {
+            primary_action: () => {
                 const $button = dialog.get_primary_btn();
                 $button.prop("disabled", true);
 
@@ -533,9 +523,7 @@ class DeliveryManagementPage {
                     method: "pharma_erp.pharma_erp.page.delivery_management.delivery_management.create_delivery_trip",
                     args: {
                         invoice_names: JSON.stringify(names),
-                        vehicle: values.vehicle,
-                        shift_reference: values.shift_reference || "",
-                        delivery_method: values.delivery_method
+                        shift_reference: currentShift
                     },
                     freeze: true,
                     freeze_message: __("جاري إنشاء رحلة التوصيل..."),

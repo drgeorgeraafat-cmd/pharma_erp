@@ -18,12 +18,17 @@ window.ReturnsManager = {
                     const result = await PharmacyAPI.createSalesReturn(data);
                     dialog.hide();
 
+                    if (data.apply_to_original_invoice) {
+                        await this.showApplicationResult(result);
+                    }
+
                     // Stay on Pharmacy POS. Opening the standard Sales Invoice
                     // form is now optional instead of automatic.
                     if (result.customer && PharmacyPOS.state.customer?.name === result.customer) {
                         await PaymentManager.loadCustomerContext(result.customer);
                     }
 
+                    if (data.apply_to_original_invoice) return;
                     const creditMessage = result.keep_as_credit
                         ? `<p><strong>${__("Customer Credit Added")}:</strong> ${format_currency(result.credit_amount || 0)}</p>`
                         : "";
@@ -51,6 +56,46 @@ window.ReturnsManager = {
         dialog.__manualItems = [];
         this.bind(dialog);
         await this.searchInvoices(dialog, "");
+    },
+
+    async showApplicationResult(result) {
+        const notes = result.credit_notes || result.names || (result.name ? [result.name] : []);
+        const escape = frappe.utils.escape_html;
+        const links = notes.map(name =>
+            `<li><a href="/app/sales-invoice/${encodeURIComponent(name)}" target="_blank">${escape(name)}</a></li>`
+        ).join("");
+        if (Number(result.docstatus) !== 1) {
+            frappe.msgprint({
+                title: __("Credit Note Draft"),
+                message: `<p>${__("The amount will be verified after submission and reconciliation.")}</p><ul>${links}</ul>`,
+            });
+            return;
+        }
+
+        const reads = await Promise.allSettled(notes.map(credit_note => frappe.call({
+            type: "GET",
+            method: "pharma_erp.pharma_erp.page.pharmacy_pos.api.get_delivery_return_application",
+            args: { credit_note },
+        })));
+        const applications = reads.map(read => read.status === "fulfilled" ? read.value?.message : null);
+        const confirmed = Boolean(result.delivery_return_complete && notes.length
+            && applications.every(application => application?.confirmed));
+        const amounts = applications.map(application => {
+            if (!application || application.amount_applied === null) return "";
+            const money = amount => amount == null ? __("Unverified") : format_currency(amount, application.currency);
+            return `<li><strong>${escape(application.original_invoice)}</strong> —
+                ${__("Amount applied")}: ${money(application.amount_applied)}.
+                ${__("Original invoice outstanding")}: ${money(application.original_outstanding)}.
+                ${__("Credit Note outstanding")}: ${money(application.credit_note_outstanding)}.</li>`;
+        }).join("");
+        frappe.msgprint({
+            title: confirmed ? __("Applied to original invoice") : __("Return recorded — review allocation"),
+            indicator: confirmed ? "green" : "orange",
+            message: `<ul>${links}</ul>${amounts ? `<ul>${amounts}</ul>` : ""}
+                <p>${confirmed
+                    ? __("The Payment Ledger confirms the allocation. Any earlier outstanding warning referred to the intermediate posting.")
+                    : __("The Credit Note was created. Review the outstanding amounts and the linked return workflow before taking further action.")}</p>`,
+        });
     },
 
     baseHtml() {
@@ -138,9 +183,11 @@ window.ReturnsManager = {
             : "";
         holder.innerHTML = `${requestBadge}<div class="selected-return-invoice"><h5>${frappe.utils.escape_html(details.name)} — ${frappe.utils.escape_html(details.customer_name || details.customer)}</h5>
             <table class="table table-bordered compact-table"><thead><tr><th>Item</th><th>Batch</th><th>Sold</th><th>Returned</th><th>Available</th><th>Boxes</th><th>Units</th><th>Rate</th></tr></thead><tbody>${rows}</tbody></table></div>
-            ${this.settlementHtml()}`;
+            ${this.settlementHtml(details.apply_to_original_invoice, details.delivery_return_review_required)}`;
         holder.querySelectorAll(".return-boxes, .return-units").forEach(input => input.addEventListener("input", () => this.updateReturnTotal(dialog)));
-        this.bindSettlement(holder, dialog);
+        if (!details.apply_to_original_invoice && !details.delivery_return_review_required) {
+            this.bindSettlement(holder, dialog);
+        }
         this.updateReturnTotal(dialog);
     },
 
@@ -245,7 +292,20 @@ window.ReturnsManager = {
         this.updateReturnTotal(dialog);
     },
 
-    settlementHtml() {
+    settlementHtml(applyToOriginal = false, reviewRequired = false) {
+        if (reviewRequired) {
+            return `<div class="payment-section return-settlement-section" role="alert">
+                <strong>${__("Finance review required")}</strong>
+                <p>${__("This linked delivery return cannot be settled from this screen. Ask Finance to review the original invoice balances before continuing.")}</p>
+            </div>`;
+        }
+        if (applyToOriginal) {
+            return `<div class="payment-section return-settlement-section">
+                <strong>${__("Apply to original invoice")}</strong>
+                <p>${__("The Credit Note reduces what the customer owes. The final allocation is verified after submission.")}</p>
+                <div class="return-total-line">${__("Estimated amount to apply")}: <strong class="estimated-return-total">0.00</strong></div>
+            </div>`;
+        }
         return `<div class="payment-section return-settlement-section">
             <label class="checkbox-label"><input class="keep-return-credit" type="checkbox"> Keep refund as Customer Credit</label>
             <div class="cash-customer-credit-warning is-hidden" role="alert">
@@ -321,11 +381,18 @@ window.ReturnsManager = {
         const root = dialog.get_field("return_html").$wrapper[0];
         let total = 0;
         if (dialog.__returnMode === "against_invoice" && dialog.__returnInvoice) {
+            let selected = false;
+            let automaticFee = 0;
             root.querySelectorAll(".return-item-row").forEach(row => {
                 const source = dialog.__returnInvoice.items.find(item => item.source_item === row.dataset.sourceItem);
                 const qty = flt(row.querySelector(".return-boxes")?.value || 0) + flt(row.querySelector(".return-units")?.value || 0) / (flt(source.pack_size || 1) || 1);
                 total += qty * flt(source.rate || 0);
+                if (qty > 0) selected = true;
+                if (!qty && source.is_delivery_fee && dialog.__returnInvoice.include_delivery_fee) {
+                    automaticFee += flt(source.returnable_qty) * flt(source.rate);
+                }
             });
+            if (selected) total += automaticFee;
         } else {
             total = (dialog.__manualItems || []).reduce((sum, item) => {
                 const qty = flt(item.box_qty) + flt(item.unit_qty) / (flt(item.pack_size) || 1);
@@ -343,6 +410,9 @@ window.ReturnsManager = {
         if (dialog.__returnMode === "against_invoice") {
             const details = dialog.__returnInvoice;
             if (!details) frappe.throw(__("Select the original invoice."));
+            if (details.delivery_return_review_required) {
+                frappe.throw(__("Finance must review the linked delivery return before you can create a Credit Note."));
+            }
             invoice = details.name;
             items = [...root.querySelectorAll(".return-item-row")].map(row => {
                 const source = details.items.find(item => item.source_item === row.dataset.sourceItem);
@@ -376,14 +446,16 @@ window.ReturnsManager = {
         if (!items.length) frappe.throw(__("Enter a return quantity for at least one item."));
         const view = root.querySelector(`[data-return-view="${dialog.__returnMode}"]`);
         const settlement = view.querySelector(".return-settlement-section");
-        const keepAsCredit = settlement.querySelector(".keep-return-credit")?.checked ? 1 : 0;
+        const applyToOriginal = dialog.__returnMode === "against_invoice"
+            && Boolean(dialog.__returnInvoice?.apply_to_original_invoice);
+        const keepAsCredit = !applyToOriginal && settlement.querySelector(".keep-return-credit")?.checked ? 1 : 0;
         const cashCustomerCredit = keepAsCredit && this.isDefaultCashCustomer(dialog);
         const customerCreditNote = settlement.querySelector(".cash-credit-note")?.value?.trim() || "";
         if (cashCustomerCredit && !customerCreditNote) {
             frappe.throw(__("A detailed note is required before keeping a Cash Customer refund as customer credit."));
         }
-        const payments = keepAsCredit ? [] : [...settlement.querySelectorAll(".refund-row")].map(row => ({ mode_of_payment: row.querySelector(".refund-mode")?.value || "", amount: flt(row.querySelector(".refund-amount")?.value || 0) })).filter(row => row.mode_of_payment && row.amount > 0);
-        if (!keepAsCredit && !payments.length) frappe.throw(__("Add a refund method or keep it as customer credit."));
+        const payments = applyToOriginal || keepAsCredit ? [] : [...settlement.querySelectorAll(".refund-row")].map(row => ({ mode_of_payment: row.querySelector(".refund-mode")?.value || "", amount: flt(row.querySelector(".refund-amount")?.value || 0) })).filter(row => row.mode_of_payment && row.amount > 0);
+        if (!applyToOriginal && !keepAsCredit && !payments.length) frappe.throw(__("Add a refund method or keep it as customer credit."));
         return {
             mode: dialog.__returnMode,
             invoice,
@@ -393,6 +465,7 @@ window.ReturnsManager = {
             warehouse: PharmacyPOS.state.settings.default_warehouse || "",
             reason: dialog.__manualReason || "",
             items,
+            ...(applyToOriginal ? { apply_to_original_invoice: 1 } : {}),
             keep_as_credit: keepAsCredit,
             customer_credit_note: cashCustomerCredit ? customerCreditNote : "",
             payments,
