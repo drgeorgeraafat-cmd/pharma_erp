@@ -4,6 +4,7 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
+from frappe.model import get_permitted_fields
 from frappe.model.naming import make_autoname
 from frappe.utils import cint, flt, getdate, nowdate
 
@@ -1963,7 +1964,7 @@ def search_items_for_warehouse(txt="", warehouse=None, *, limit=None, stock_only
     and Inventory Count. Callers are responsible for validating the warehouse
     operational context before invoking this helper.
     """
-    raw, like_txt, compact_txt = _search_pattern(txt)
+    raw = (txt or "").strip()
     if not raw:
         return []
 
@@ -1980,16 +1981,78 @@ def search_items_for_warehouse(txt="", warehouse=None, *, limit=None, stock_only
         if source_row:
             source_rows.append(source_row)
 
+    item_rows = _search_item_master(raw, warehouse=warehouse, limit=limit, stock_only=stock_only)
+    combined = []
+    seen = set()
+    for row in source_rows + item_rows:
+        if stock_only and not cint(row.get("is_stock_item", 1)):
+            continue
+        key = (
+            row.get("item_code") or row.get("name"),
+            row.get("matched_source_type") or "item",
+            row.get("matched_source_name") or "",
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        combined.append(row)
+        if len(combined) >= limit:
+            break
+    return combined
+
+
+def search_readable_item_master(txt, *, names=None, limit=15):
+    """Reuse POS matching over readable Item records, with no stock or pricing reads."""
+    if names is not None and not names:
+        return []
+    filters = {"name": ["in", sorted(names)]} if names is not None else {}
+    allowed = frappe.get_list("Item", filters=filters, pluck="name", limit_page_length=0)
+    if not allowed:
+        return []
+    return [row for row in _search_item_master(txt, limit=limit, readable_items=tuple(allowed))
+            if frappe.get_doc("Item", row.name).has_permission("read")]
+
+
+def _search_item_master(txt, *, warehouse="", limit=20, stock_only=False, readable_items=None):
+    raw, like_txt, compact_txt = _search_pattern(txt)
+    catalog = readable_items is not None
+    if not raw or (catalog and not compact_txt):
+        return []
+    # Subsequence matching is a fallback behind exact, prefix and substring hits.
+    characters = [character for character in compact_txt if character.isalnum()]
+    fuzzy = len(characters) >= 3 and any(character.isalpha() for character in characters)
+    restricted_fields = catalog and frappe.session.user != "Administrator"
+    permitted = set(get_permitted_fields("Item", permission_type="read")) if restricted_fields else None
+
+    def item_field(fieldname):
+        if (permitted is None or fieldname in permitted) and _has_field("Item", fieldname):
+            return f"i.{fieldname}"
+        return "''"
+
+    code_sql = item_field("item_code")
+    name_sql = item_field("item_name")
+    arabic_sql = item_field("custom_item_name_ar")
+    keywords_sql = item_field("custom_search_keywords")
+    can_search_barcodes = True
+    if restricted_fields:
+        meta = frappe.get_meta("Item")
+        barcode_table = meta.get_field("barcodes")
+        can_search_barcodes = (
+            barcode_table is not None
+            and (not barcode_table.permlevel or barcode_table.permlevel in meta.get_permlevel_access("read"))
+            and "barcode" in get_permitted_fields("Item Barcode", parenttype="Item", permission_type="read")
+        )
+    barcode_join = ("LEFT JOIN `tabItem Barcode` ib ON ib.parent = i.name "
+                    "AND ib.parenttype = 'Item' AND ib.parentfield = 'barcodes'") if can_search_barcodes else ""
+    barcode_sql = "ib.barcode" if can_search_barcodes else "''"
     customer_price_sql = "i.custom_customer_price" if _has_field("Item", "custom_customer_price") else "0"
     origin_sql = "i.custom_item_origin" if _has_field("Item", "custom_item_origin") else "''"
     pack_size_sql = "i.custom_pack_size" if _has_field("Item", "custom_pack_size") else "1"
     box_only_sql = "i.custom_box_only" if _has_field("Item", "custom_box_only") else "0"
-    arabic_sql = "i.custom_item_name_ar" if _has_field("Item", "custom_item_name_ar") else "''"
-    keywords_sql = "i.custom_search_keywords" if _has_field("Item", "custom_search_keywords") else "''"
     stock_filter_sql = "AND IFNULL(i.is_stock_item, 0) = 1" if stock_only else ""
 
     child_enabled = (
-        frappe.db.exists("DocType", "Item Active Ingredient")
+        not catalog and frappe.db.exists("DocType", "Item Active Ingredient")
         and _has_field("Item", "custom_active_ingredients")
         and _has_field("Item Active Ingredient", "active_ingredient")
     )
@@ -2034,59 +2097,56 @@ def search_items_for_warehouse(txt="", warehouse=None, *, limit=None, stock_only
         child_join = master_join = ingredient_search_sql = ""
         ingredient_summary_sql = "''"
 
-    item_rows = frappe.db.sql(
+    regular_match = f"""
+        i.name LIKE %(like_txt)s OR {code_sql} LIKE %(like_txt)s
+        OR IFNULL({name_sql}, '') LIKE %(like_txt)s
+        OR IFNULL({arabic_sql}, '') LIKE %(like_txt)s
+        OR IFNULL({keywords_sql}, '') LIKE %(like_txt)s
+        OR IFNULL({barcode_sql}, '') LIKE %(like_txt)s
+        OR REPLACE(REPLACE(LOWER(IFNULL({name_sql}, '')), ' ', ''), '-', '') LIKE %(compact_like)s
+        OR REPLACE(REPLACE(LOWER(IFNULL({arabic_sql}, '')), ' ', ''), '-', '') LIKE %(compact_like)s
+        {ingredient_search_sql}
+    """
+    where = "i.name IN %(readable_items)s" if catalog else "IFNULL(i.disabled, 0) = 0 AND IFNULL(i.is_sales_item, 1) = 1"
+    pos_fields = "" if catalog else f"""
+        , {keywords_sql} AS search_keywords, i.image, i.stock_uom, i.has_batch_no, i.is_stock_item,
+        {customer_price_sql} AS customer_price, {origin_sql} AS item_origin,
+        {pack_size_sql} AS pack_size, {box_only_sql} AS box_only,
+        COALESCE((SELECT SUM(bin.actual_qty) FROM `tabBin` bin WHERE bin.item_code = i.name
+            AND (%(warehouse)s = '' OR bin.warehouse = %(warehouse)s)), 0) AS actual_qty,
+        MAX({barcode_sql}) AS barcode, {ingredient_summary_sql} AS ingredient_summary
+    """
+    return frappe.db.sql(
         f"""
         SELECT
             i.name,
-            i.item_code,
-            i.item_name,
-            {arabic_sql} AS item_name_ar,
-            {keywords_sql} AS search_keywords,
-            i.image,
-            i.stock_uom,
-            i.has_batch_no,
-            i.is_stock_item,
-            {customer_price_sql} AS customer_price,
-            {origin_sql} AS item_origin,
-            {pack_size_sql} AS pack_size,
-            {box_only_sql} AS box_only,
-            COALESCE((
-                SELECT SUM(bin.actual_qty)
-                FROM `tabBin` bin
-                WHERE bin.item_code = i.name
-                  AND (%(warehouse)s = '' OR bin.warehouse = %(warehouse)s)
-            ), 0) AS actual_qty,
-            MAX(ib.barcode) AS barcode,
-            {ingredient_summary_sql} AS ingredient_summary
+            {code_sql} AS item_code,
+            {name_sql} AS item_name,
+            {arabic_sql} AS item_name_ar
+            {pos_fields}
         FROM `tabItem` i
-        LEFT JOIN `tabItem Barcode` ib ON ib.parent = i.name
+        {barcode_join}
         {child_join}
         {master_join}
-        WHERE IFNULL(i.disabled, 0) = 0
-          AND IFNULL(i.is_sales_item, 1) = 1
+        WHERE {where}
           {stock_filter_sql}
           AND (
-              i.name LIKE %(like_txt)s
-              OR i.item_code LIKE %(like_txt)s
-              OR IFNULL(i.item_name, '') LIKE %(like_txt)s
-              OR IFNULL({arabic_sql}, '') LIKE %(like_txt)s
-              OR IFNULL({keywords_sql}, '') LIKE %(like_txt)s
-              OR IFNULL(ib.barcode, '') LIKE %(like_txt)s
-              OR REPLACE(REPLACE(LOWER(IFNULL(i.item_name, '')), ' ', ''), '-', '') LIKE %(compact_like)s
-              OR REPLACE(REPLACE(LOWER(IFNULL({arabic_sql}, '')), ' ', ''), '-', '') LIKE %(compact_like)s
-              {ingredient_search_sql}
+              {regular_match}
+              OR (%(fuzzy)s AND (i.name LIKE %(subsequence)s OR {code_sql} LIKE %(subsequence)s
+                  OR {name_sql} LIKE %(subsequence)s OR {arabic_sql} LIKE %(subsequence)s))
           )
         GROUP BY i.name
         ORDER BY
-            MAX(CASE WHEN ib.barcode = %(raw)s THEN 0 ELSE 1 END),
-            CASE WHEN i.item_code = %(raw)s THEN 0 ELSE 1 END,
-            CASE WHEN LOWER(i.item_name) = LOWER(%(raw)s) THEN 0 ELSE 1 END,
+            MIN(CASE WHEN {barcode_sql} = %(raw)s THEN 0 ELSE 1 END),
+            CASE WHEN {code_sql} = %(raw)s THEN 0 ELSE 1 END,
+            CASE WHEN LOWER({name_sql}) = LOWER(%(raw)s) THEN 0 ELSE 1 END,
             CASE WHEN LOWER(IFNULL({arabic_sql}, '')) = LOWER(%(raw)s) THEN 0 ELSE 1 END,
-            CASE WHEN i.item_code LIKE %(starts)s THEN 0 ELSE 1 END,
-            CASE WHEN i.item_name LIKE %(starts)s THEN 0 ELSE 1 END,
-            i.item_name ASC,
+            CASE WHEN {code_sql} LIKE %(starts)s THEN 0 ELSE 1 END,
+            CASE WHEN {name_sql} LIKE %(starts)s THEN 0 ELSE 1 END,
+            MAX(CASE WHEN {regular_match} THEN 1 ELSE 0 END) DESC,
+            {name_sql} ASC,
             i.name ASC
-        LIMIT %(limit)s
+        {'LIMIT %(limit)s' if limit is not None else ''}
         """,
         {
             "raw": raw,
@@ -2095,28 +2155,12 @@ def search_items_for_warehouse(txt="", warehouse=None, *, limit=None, stock_only
             "starts": f"{raw}%",
             "warehouse": warehouse,
             "limit": limit,
+            "readable_items": readable_items,
+            "fuzzy": fuzzy,
+            "subsequence": "%" + "%".join(characters) + "%",
         },
         as_dict=True,
     )
-
-    combined = []
-    seen = set()
-    for row in source_rows + item_rows:
-        if stock_only and not cint(row.get("is_stock_item", 1)):
-            continue
-        key = (
-            row.get("item_code") or row.get("name"),
-            row.get("matched_source_type") or "item",
-            row.get("matched_source_name") or "",
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        combined.append(row)
-        if len(combined) >= limit:
-            break
-    return combined
-
 
 @frappe.whitelist()
 def search_items(txt="", warehouse=None, branch=None):

@@ -1,0 +1,15 @@
+{
+ "content": null,
+ "docstatus": 0,
+ "doctype": "Page",
+ "icon": "octicon octicon-graph",
+ "module": "Pharma Erp",
+ "name": "product-profitability",
+ "page_name": "product-profitability",
+ "roles": [{"role": "Accounts Manager"}],
+ "script": null,
+ "standard": "Yes",
+ "style": null,
+ "system_page": 0,
+ "title": "تقرير الأرباح"
+}

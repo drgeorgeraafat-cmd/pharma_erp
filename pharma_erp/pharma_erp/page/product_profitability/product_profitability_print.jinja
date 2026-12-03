@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ report.title }}</title>
+<style>
+  body { margin: 2rem; color: #173b37; font: 13px/1.55 system-ui, sans-serif; }
+  h1 { margin: 0; font-size: 27px; } h2 { margin: 1.15rem 0 .5rem; font-size: 16px; }
+  p { margin: .45rem 0; } .scope { color: #364f4b; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: start; border-bottom: 1px solid #cbd9d6; padding: 5px 7px; }
+  th { background: #eaf2ef; } .amount { direction: ltr; unicode-bidi: isolate; white-space: nowrap; }
+  .summary { max-width: 540px; } .summary td { text-align: end; }
+  .details { font-size: 11px; } .details th, .details td { padding: 4px 5px; }
+  .loss td:first-child, .negative { color: #8c2430; font-weight: 700; }
+  .note { color: #805514; } .hint { margin-block-end: 1.4rem; }
+  @media print { .hint { display: none; } body { margin: 0; } tr { break-inside: avoid; } }
+  @page { size: A4 landscape; margin: 10mm; }
+</style>
+</head>
+<body>
+  <p class="hint">استخدم أمر الطباعة في المتصفح للطباعة أو الحفظ كملف PDF.</p>
+  <h1>{{ report.title }}</h1>
+  <p class="scope">
+    {% for key, value in report.filters.items() %}
+    <span>{{ labels[key] }} <bdi>{{ value }}</bdi></span>{% if not loop.last %} · {% endif %}
+    {% endfor %}
+  </p>
+  <p>{{ state }} · {{ report.currency }}</p>
+  {% for note in report.notes %}<p class="note">{{ note }}</p>{% endfor %}
+  <h2>الملخص</h2>
+  <table class="summary">
+    <tbody>
+    {% for key, label, kind in report.metrics %}
+    <tr><th scope="row">{{ label }}</th><td><bdi class="amount">{{ display(report.summary[key], kind) }}</bdi></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <h2>تفاصيل المنتجات</h2>
+  {% if report.details %}
+  <table class="details">
+    <thead><tr>{% for _, label, _ in report.columns %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for row in report.details %}
+    <tr{% if row.gross_profit|float < 0 %} class="loss"{% endif %}>
+      {% for key, _, kind in report.columns %}
+      <td{% if key in ('gross_profit', 'margin') and row[key]|float < 0 %} class="negative"{% endif %}><bdi{% if kind != 'text' %} class="amount"{% endif %}>{{ display(row[key], kind) }}</bdi></td>
+      {% endfor %}
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p>لا توجد تفاصيل منتجات في النطاق المحدد.</p>{% endif %}
+</body>
+</html>
