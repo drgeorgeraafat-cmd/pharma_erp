@@ -8,6 +8,7 @@ definition for later channel adapters.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any
 
 import frappe
@@ -253,7 +254,7 @@ def _bin_row(item_code: str, warehouse: str) -> frappe._dict:
     )
 
 
-def _active_sre_rows(item_code: str, warehouse: str) -> list[frappe._dict]:
+def _active_sre_rows(item_code: str | tuple, warehouse: str) -> list[frappe._dict]:
     if not _doctype_exists("Stock Reservation Entry"):
         return []
     return frappe.get_all(
@@ -266,6 +267,7 @@ def _active_sre_rows(item_code: str, warehouse: str) -> list[frappe._dict]:
         },
         fields=[
             "name",
+            "item_code",
             "reserved_qty",
             "delivered_qty",
             "reservation_based_on",
@@ -414,6 +416,10 @@ def _effective_safety_floor(item_code: str, warehouse: str, item: frappe._dict) 
         {"parent": item_code, "parenttype": "Item", "warehouse": warehouse},
         "warehouse_reorder_level",
     )
+    return _stock_safety_floor(item, reorder_level)
+
+
+def _stock_safety_floor(item, reorder_level):
     item_safety = normalized_qty(item.safety_stock)
     warehouse_reorder = normalized_qty(reorder_level)
     return frappe._dict(
@@ -421,6 +427,77 @@ def _effective_safety_floor(item_code: str, warehouse: str, item: frappe._dict) 
         warehouse_reorder_level=warehouse_reorder,
         effective_safety_floor=max(item_safety, warehouse_reorder),
     )
+
+
+def _item_stock_quantities(item, actual_qty, batches):
+    physical_qty = normalized_qty(actual_qty)
+    blockers = []
+    if cint(item.disabled):
+        blockers.append("item_disabled")
+    if not cint(item.is_stock_item):
+        blockers.append("item_not_stock")
+
+    sellable_qty = physical_qty
+    if blockers:
+        sellable_qty = 0.0
+    elif cint(item.has_batch_no):
+        sellable_qty = normalized_qty(min(
+            physical_qty, sum(row.physical_qty for row in batches if row.sellable)
+        ))
+    return physical_qty, sellable_qty, normalized_qty(physical_qty - sellable_qty), blockers
+
+
+def get_warehouse_stock_quantities(items, warehouse):
+    """Evaluate report stock for a bounded page of readable, warehouse-scoped items."""
+    from pharma_erp.pharma_erp.sales_commitments import warehouse_commitments_for_items
+
+    if not items:
+        return {}
+    item_codes = [item.name for item in items]
+    reservations = defaultdict(list)
+    for row in _active_sre_rows(("in", item_codes), warehouse):
+        reservations[row.item_code].append(row)
+    commitments = warehouse_commitments_for_items(item_codes, warehouse, reservations)
+
+    reorder_levels = {}
+    for row in frappe.get_all(
+        "Item Reorder",
+        filters={"parent": ("in", item_codes), "parenttype": "Item", "warehouse": warehouse},
+        fields=["parent", "warehouse_reorder_level"],
+        order_by="modified desc",
+    ):
+        # Match get_value's first row even if legacy data contains duplicate reorder rows.
+        reorder_levels.setdefault(row.parent, row.warehouse_reorder_level)
+
+    as_of_date = getdate(nowdate())
+    rows = {}
+    for item in items:
+        holds = reservations[item.name]
+        batches = []
+        if cint(item.has_batch_no) and normalized_qty(item.actual_qty) > 0:
+            # ERPNext's current sellable Batch lookup applies item-specific POS and SRE holds.
+            batches = _batch_rows(item.name, warehouse, sre_rows=holds, as_of_date=as_of_date)
+        physical, sellable, blocked, _ = _item_stock_quantities(item, item.actual_qty, batches)
+        demand = commitments[item.name]
+        reserved = normalized_qty(sum(_remaining_reservation(row) for row in holds))
+        safety = _stock_safety_floor(item, reorder_levels.get(item.name))
+        metrics = compute_availability_metrics(
+            item_sellable_qty=sellable,
+            source_sellable_qty=sellable,
+            item_reserved_qty=demand["charged_qty"],
+            source_reserved_qty=reserved,
+            safety_floor=safety.effective_safety_floor,
+        )
+        rows[item.name] = {
+            "physical_qty": physical,
+            "item_sellable_qty": sellable,
+            "blocked_qty": blocked,
+            "item_reserved_qty": reserved,
+            **demand,
+            "safety_floor": safety.effective_safety_floor,
+            **metrics,
+        }
+    return rows
 
 
 def _approved_unissued_transfer_qty(item_code: str, warehouse: str) -> frappe._dict:
@@ -550,13 +627,7 @@ def get_unified_stock_availability(
     )
     item = _item_row(item_code)
     bin_row = _bin_row(item_code, context.warehouse)
-    physical_qty = normalized_qty(bin_row.actual_qty)
     projected_qty = round(flt(bin_row.projected_qty), 6)
-    blockers = []
-    if cint(item.disabled):
-        blockers.append("item_disabled")
-    if not cint(item.is_stock_item):
-        blockers.append("item_not_stock")
 
     sre_rows = _active_sre_rows(item_code, context.warehouse)
     item_reserved_qty = normalized_qty(sum(_remaining_reservation(row) for row in sre_rows))
@@ -567,28 +638,17 @@ def get_unified_stock_availability(
 
         commitments = warehouse_commitments(item_code, context.warehouse, sre_rows, reservation_owner_line)
         charged = commitments["charged_qty"]
-    batches = []
-    if cint(item.has_batch_no):
-        batches = _batch_rows(
+    batches = (
+        _batch_rows(
             item_code,
             context.warehouse,
             sre_rows=sre_rows,
             as_of_date=effective_date,
-        )
-        item_sellable_qty = normalized_qty(
-            min(
-                physical_qty,
-                sum(row.physical_qty for row in batches if row.sellable),
-            )
-        )
-        blocked_qty = normalized_qty(physical_qty - item_sellable_qty)
-    else:
-        item_sellable_qty = physical_qty
-        blocked_qty = 0.0
-
-    if blockers:
-        item_sellable_qty = 0.0
-        blocked_qty = physical_qty
+        ) if cint(item.has_batch_no) else []
+    )
+    physical_qty, item_sellable_qty, blocked_qty, blockers = _item_stock_quantities(
+        item, bin_row.actual_qty, batches
+    )
 
     source_physical_qty = physical_qty
     source_sellable_qty = item_sellable_qty

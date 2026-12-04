@@ -112,6 +112,8 @@
         const panel = document.createElement("section");
         panel.className = panelClass;
         panel.setAttribute("aria-label", __(name));
+        const branchView = !report.get_filter_value("item_code");
+        panel.classList.toggle("show-table", branchView);
         const sheet = document.createElement("style");
         sheet.textContent = css;
         panel.append(sheet);
@@ -128,15 +130,24 @@
         const toggle = document.createElement("button");
         toggle.type = "button";
         toggle.className = "btn btn-default btn-xs";
-        toggle.textContent = __("Table view");
+        toggle.textContent = branchView ? __("Compact view") : __("Table view");
         toggle.addEventListener("click", () => {
             const table = panel.classList.toggle("show-table");
             toggle.textContent = table ? __("Compact view") : __("Table view");
             toggle.setAttribute("aria-pressed", String(table));
         });
-        toggle.setAttribute("aria-pressed", "false");
+        toggle.setAttribute("aria-pressed", String(branchView));
         panel.append(toggle, buildTable(columns, report.data));
         wrapper.prepend(panel);
+    }
+
+    function firstCatalogPage(report) {
+        if (report._no_refresh) return;
+        const page = report.get_filter("catalog_page");
+        if (!report.get_filter_value("item_code") && Number(page.get_value()) > 1) {
+            return page.set_value(1);
+        }
+        return report.refresh(true);
     }
 
     frappe.query_reports[name] = {
@@ -145,13 +156,30 @@
                 on_change(report) {
                     const input = report.get_filter("item_code", false)?.$input;
                     if (input) input.cache = {};
-                    if (!report._no_refresh) report.refresh(true);
+                    return firstCatalogPage(report);
                 }},
-            {fieldname: "item_code", label: __("Item"), fieldtype: "Link", options: "Item", reqd: 1,
+            {fieldname: "item_code", label: __("Item"), fieldtype: "Link", options: "Item",
                 only_select: 1,
                 get_query() {
                     return {query, filters: {branch: frappe.query_report.get_filter_value("branch")}};
                 }},
+            {
+                fieldname: "stock_status", label: __("Stock Status"), fieldtype: "Select",
+                options: [
+                    {value: "all", label: __("All Items")},
+                    {value: "out_of_stock", label: __("Out of Stock")},
+                    {value: "no_sellable_stock", label: __("No Sellable Stock")},
+                    {value: "no_available_to_promise", label: __("No Available to Promise")},
+                ],
+                default: "all",
+                depends_on: "eval:!doc.item_code",
+                on_change: firstCatalogPage,
+            },
+            {
+                fieldname: "catalog_page", label: __("Catalog Page"), fieldtype: "Int", min: 1,
+                default: 1,
+                depends_on: "eval:!doc.item_code",
+            },
         ],
         onload(report) {
             // Query reports share a single Desk wrapper across route changes.
