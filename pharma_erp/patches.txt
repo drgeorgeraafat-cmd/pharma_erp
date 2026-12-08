@@ -47,3 +47,5 @@ pharma_erp.patches.v1_19.setup_expired_drugs_return_workflow
 pharma_erp.patches.v1_20.guard_supplier_claim_eligible_invoices
 pharma_erp.patches.v1_21.setup_sales_online_branch_integration
 pharma_erp.patches.v1_22.setup_shift_delivery_branch_integration
+pharma_erp.patches.v1_22.shortage_core_indexes
+pharma_erp.patches.v1_22.setup_pharmacy_branch_reader

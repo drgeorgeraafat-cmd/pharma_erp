@@ -1,0 +1,213 @@
+{
+ "doctype": "DocType",
+ "name": "Pharmacy Movement Snapshot",
+ "module": "Pharma Erp",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "track_changes": 0,
+ "field_order": [
+  "company",
+  "branch",
+  "warehouse",
+  "item_code",
+  "snapshot_key",
+  "window_days",
+  "stock_uom",
+  "period_start",
+  "period_end",
+  "coverage_start",
+  "coverage_days",
+  "gross_qty",
+  "return_qty",
+  "net_qty",
+  "daily_rate",
+  "monthly_rate",
+  "history_status",
+  "stockout_observed",
+  "attribution_exceptions",
+  "last_sale_date",
+  "last_sale",
+  "last_purchase_date",
+  "last_purchase",
+  "last_purchase_type",
+  "provenance",
+  "refreshed_at"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "read_only": 1,
+   "options": "Company"
+  },
+  {
+   "fieldname": "branch",
+   "fieldtype": "Link",
+   "label": "Branch",
+   "read_only": 1,
+   "options": "Branch"
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "read_only": 1,
+   "options": "Warehouse",
+   "search_index": 1
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item Code",
+   "read_only": 1,
+   "options": "Item",
+   "search_index": 1
+  },
+  {
+   "fieldname": "snapshot_key",
+   "fieldtype": "Data",
+   "label": "Snapshot Key",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "window_days",
+   "fieldtype": "Int",
+   "label": "Window Days",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "stock_uom",
+   "fieldtype": "Link",
+   "label": "Stock Uom",
+   "read_only": 1,
+   "options": "UOM"
+  },
+  {
+   "fieldname": "period_start",
+   "fieldtype": "Date",
+   "label": "Period Start",
+   "read_only": 1
+  },
+  {
+   "fieldname": "period_end",
+   "fieldtype": "Date",
+   "label": "Period End",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "coverage_start",
+   "fieldtype": "Date",
+   "label": "Coverage Start",
+   "read_only": 1
+  },
+  {
+   "fieldname": "coverage_days",
+   "fieldtype": "Int",
+   "label": "Coverage Days",
+   "read_only": 1
+  },
+  {
+   "fieldname": "gross_qty",
+   "fieldtype": "Float",
+   "label": "Gross Qty",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "return_qty",
+   "fieldtype": "Float",
+   "label": "Return Qty",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "net_qty",
+   "fieldtype": "Float",
+   "label": "Net Qty",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "daily_rate",
+   "fieldtype": "Float",
+   "label": "Daily Rate",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "monthly_rate",
+   "fieldtype": "Float",
+   "label": "Monthly Rate",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "history_status",
+   "fieldtype": "Data",
+   "label": "History Status",
+   "read_only": 1
+  },
+  {
+   "fieldname": "stockout_observed",
+   "fieldtype": "Check",
+   "label": "Stockout Observed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "attribution_exceptions",
+   "fieldtype": "Int",
+   "label": "Attribution Exceptions",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_sale_date",
+   "fieldtype": "Date",
+   "label": "Last Sale Date",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_sale",
+   "fieldtype": "Data",
+   "label": "Last Sale",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_purchase_date",
+   "fieldtype": "Date",
+   "label": "Last Purchase Date",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_purchase",
+   "fieldtype": "Data",
+   "label": "Last Purchase",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_purchase_type",
+   "fieldtype": "Data",
+   "label": "Last Purchase Type",
+   "read_only": 1
+  },
+  {
+   "fieldname": "provenance",
+   "fieldtype": "Select",
+   "label": "Provenance",
+   "read_only": 1,
+   "options": "Synthetic\nProduction"
+  },
+  {
+   "fieldname": "refreshed_at",
+   "fieldtype": "Datetime",
+   "label": "Refreshed At",
+   "read_only": 1
+  }
+ ],
+ "permissions": [],
+ "modified": "2026-12-04 12:00:00.000000"
+}

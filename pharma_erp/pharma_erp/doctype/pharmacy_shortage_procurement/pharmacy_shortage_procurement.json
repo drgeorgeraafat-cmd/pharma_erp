@@ -1,0 +1,102 @@
+{
+ "doctype": "DocType",
+ "name": "Pharmacy Shortage Procurement",
+ "module": "Pharma Erp",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "track_changes": 0,
+ "field_order": [
+  "shortage",
+  "material_request",
+  "request_line",
+  "request_token",
+  "ordered_item",
+  "stock_uom",
+  "stock_qty",
+  "requested_date",
+  "purchased_by",
+  "reviewed_by",
+  "reason"
+ ],
+ "fields": [
+  {
+   "fieldname": "shortage",
+   "fieldtype": "Link",
+   "label": "Shortage",
+   "read_only": 1,
+   "options": "Pharmacy Shortage",
+   "search_index": 1
+  },
+  {
+   "fieldname": "material_request",
+   "fieldtype": "Data",
+   "label": "Material Request",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "request_line",
+   "fieldtype": "Data",
+   "label": "Request Line",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "request_token",
+   "fieldtype": "Data",
+   "label": "Request Token",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "ordered_item",
+   "fieldtype": "Link",
+   "label": "Ordered Item",
+   "read_only": 1,
+   "options": "Item"
+  },
+  {
+   "fieldname": "stock_uom",
+   "fieldtype": "Link",
+   "label": "Stock Uom",
+   "read_only": 1,
+   "options": "UOM"
+  },
+  {
+   "fieldname": "stock_qty",
+   "fieldtype": "Float",
+   "label": "Stock Qty",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "requested_date",
+   "fieldtype": "Date",
+   "label": "Requested Date",
+   "read_only": 1
+  },
+  {
+   "fieldname": "purchased_by",
+   "fieldtype": "Link",
+   "label": "Purchased By",
+   "read_only": 1,
+   "options": "User"
+  },
+  {
+   "fieldname": "reviewed_by",
+   "fieldtype": "Link",
+   "label": "Reviewed By",
+   "read_only": 1,
+   "options": "User"
+  },
+  {
+   "fieldname": "reason",
+   "fieldtype": "Small Text",
+   "label": "Reason",
+   "read_only": 1
+  }
+ ],
+ "permissions": [],
+ "modified": "2026-12-04 12:00:00.000000"
+}

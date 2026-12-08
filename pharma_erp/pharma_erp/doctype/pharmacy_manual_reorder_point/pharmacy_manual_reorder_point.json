@@ -1,0 +1,102 @@
+{
+ "doctype": "DocType",
+ "name": "Pharmacy Manual Reorder Point",
+ "module": "Pharma Erp",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "track_changes": 1,
+ "field_order": [
+  "company",
+  "branch",
+  "warehouse",
+  "item_code",
+  "scope_key",
+  "stock_uom",
+  "configured",
+  "reorder_point",
+  "changed_by",
+  "changed_at",
+  "change_reason"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "read_only": 1,
+   "options": "Company"
+  },
+  {
+   "fieldname": "branch",
+   "fieldtype": "Link",
+   "label": "Branch",
+   "read_only": 1,
+   "options": "Branch"
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "read_only": 1,
+   "options": "Warehouse",
+   "search_index": 1
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item Code",
+   "read_only": 1,
+   "options": "Item",
+   "search_index": 1
+  },
+  {
+   "fieldname": "scope_key",
+   "fieldtype": "Data",
+   "label": "Scope Key",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "stock_uom",
+   "fieldtype": "Link",
+   "label": "Stock Uom",
+   "read_only": 1,
+   "options": "UOM"
+  },
+  {
+   "fieldname": "configured",
+   "fieldtype": "Check",
+   "label": "Configured",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reorder_point",
+   "fieldtype": "Float",
+   "label": "Reorder Point",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "changed_by",
+   "fieldtype": "Link",
+   "label": "Changed By",
+   "read_only": 1,
+   "options": "User"
+  },
+  {
+   "fieldname": "changed_at",
+   "fieldtype": "Datetime",
+   "label": "Changed At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "change_reason",
+   "fieldtype": "Small Text",
+   "label": "Change Reason",
+   "read_only": 1
+  }
+ ],
+ "permissions": [],
+ "modified": "2026-12-04 12:00:00.000000"
+}

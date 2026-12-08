@@ -5,7 +5,15 @@ frappe.pages["purchase-invoice-management"].on_page_load = function (wrapper) {
         single_column: true,
     });
 
-    new PurchaseInvoiceManagementPageV1(page, wrapper);
+    wrapper.purchaseInvoiceManagement = new PurchaseInvoiceManagementPageV1(page, wrapper);
+};
+
+frappe.pages["purchase-invoice-management"].on_page_show = function (wrapper) {
+    const options = frappe.route_options;
+    if (!options || !Object.hasOwn(options, "purchase_request")) return;
+    const name = options.purchase_request;
+    delete options.purchase_request;
+    return wrapper.purchaseInvoiceManagement.loadStageOneRequest(name);
 };
 
 
@@ -42,6 +50,8 @@ class PurchaseInvoiceManagementPageV1 {
         this.loadingInvoice = false;
         this.procurementLinks = this.loadProcurementLinks();
         this.procurementMatchPreview = null;
+        this.stageOneRequest = null;
+        this.stageOneRequestVersion = 0;
         this.printIdentityCache = {};
         this.supplierSettlementContext = null;
         this.supplierSettlementLoading = false;
@@ -755,7 +765,7 @@ class PurchaseInvoiceManagementPageV1 {
                         <div class="pimv1-workflow-step">
                             <div class="pimv1-workflow-head">
                                 <span class="pimv1-workflow-index">2</span>
-                                <div><div class="pimv1-workflow-title">${__("Order")}</div><div class="pimv1-workflow-note">${__("Supplier and quantities actually ordered")}</div></div>
+                                <div><div class="pimv1-workflow-title">${__("Order")}</div><div class="pimv1-workflow-note">${__("Supplier, quantities, and estimated purchase cost")}</div></div>
                             </div>
                             <div class="pimv1-workflow-actions">
                                 <button type="button" class="btn btn-default btn-sm" data-action="load-purchase-order">${__("Load")}</button>
@@ -782,6 +792,7 @@ class PurchaseInvoiceManagementPageV1 {
                             </div>
                         </div>
                     </div>
+                    <div data-role="stage-one-request" aria-live="polite"></div>
                 </div>
 
                 <div class="pimv1-section pimv1-open-drafts-section" data-role="open-procurement-drafts-section">
@@ -940,6 +951,7 @@ class PurchaseInvoiceManagementPageV1 {
         this.refreshCards();
         this.renderSupplierSettlement();
         this.renderProcurementMatchPreview();
+        this.renderStageOneRequest();
         this.fetchProcurementMatchPreview();
         this.offerLocalDraftRestore();
         this.initialRenderComplete = true;
@@ -1098,6 +1110,10 @@ all`,
             this.openProcurementSummaryPreview(invoiceName);
         });
         this.$main.on("click.pimv1", "[data-action='load-purchase-request']", () => this.openProcurementSourcePicker("purchase_request"));
+        this.$main.on("click.pimv1", "[data-action='continue-stage-one-request']", () => {
+            const request = this.stageOneRequest?.loaded?.document;
+            if (request && cint(request.docstatus) < 2) this.openProcurementSourcePicker("purchase_request", request.name);
+        });
         this.$main.on("click.pimv1", "[data-action='load-purchase-order']", () => this.openProcurementSourcePicker("purchase_order"));
         this.$main.on("click.pimv1", "[data-action='load-purchase-receipt']", () => this.openProcurementSourcePicker("purchase_receipt"));
         this.$main.on("click.pimv1", "[data-action='create-purchase-request-draft']", () => this.createPurchaseRequestDraft());
@@ -2121,6 +2137,7 @@ all`,
             has_expiry_date:cint(context.has_expiry_date||values.has_expiry_date),current_customer_price:flt(context.custom_customer_price||values.current_customer_price),
             risk_level:risk.level,risk_flags:risk.flags,risk_messages:risk.messages,risk_confirmed:cint(values.risk_confirmed),
             risk_confirmation_reason:values.risk_confirmation_reason||"",risk_metrics:context.risk||values.risk_metrics||{},
+            po_estimate: context.po_estimate,
         };
     }
 
@@ -2359,6 +2376,13 @@ all`,
         this.applyInlineValue($(event.currentTarget));
     }
 
+    purchaseOrderEstimate(row) {
+        const estimate = row.po_estimate;
+        if (!estimate || estimate.uom !== row.uom || cint(row.is_bonus)) return "";
+        if (estimate.rate === null) return __("No eligible purchase history");
+        return __("{0} {1} per {2}", [this.number(estimate.rate), estimate.currency, estimate.uom]);
+    }
+
     renderRows() {
         const $body = this.$main.find("[data-role='items-body']");
         if (!this.rows.length) {
@@ -2386,11 +2410,15 @@ all`,
                 <div>${__("Item Tax Template")}</div>
                 <div>${__("Actions")}</div>
             </div>`;
-        const rows = this.rows.map((row, index) => `
+        const rows = this.rows.map((row, index) => {
+            const poEstimate = this.purchaseOrderEstimate(row);
+            return `
             <div class="pimv1-item-row ${this.rowStatus(row)} ${index === this.activeRowIndex ? "is-active" : ""}" data-row-index="${index}">
                 <div class="pimv1-row-grid">
                     <div class="pimv1-row-field"><span class="pimv1-row-number">${index + 1}</span></div>
-                    <div class="pimv1-row-field"><div class="pimv1-item-one-line" title="${this.escape(row.item_name || row.item_code)}"><span class="pimv1-item-name">${this.escape(row.item_name || row.item_code)}${(()=>{const live=this.evaluateRisk(row.risk_metrics||{},row.qty,row.conversion_factor||1,row.expiry_date);return live.level!=="None"?`<span class="pimv1-item-risk-dot" title="${this.escape((live.messages||[]).join(" • "))}">${live.level==="Critical"?"⛔":"⚠"}</span>`:""})()}</span><span class="pimv1-item-code">${this.escape(row.item_code)}</span></div></div>
+                    <div class="pimv1-row-field"><div class="pimv1-item-one-line" title="${this.escape(row.item_name || row.item_code)}"><span class="pimv1-item-name">${this.escape(row.item_name || row.item_code)}${(()=>{const live=this.evaluateRisk(row.risk_metrics||{},row.qty,row.conversion_factor||1,row.expiry_date);return live.level!=="None"?`<span class="pimv1-item-risk-dot" title="${this.escape((live.messages||[]).join(" • "))}">${live.level==="Critical"?"⛔":"⚠"}</span>`:""})()}</span><span class="pimv1-item-code">${this.escape(row.item_code)}</span></div>
+                        ${poEstimate ? `<small class="text-muted">${this.escape(__("PO estimate"))} · ${this.escape(poEstimate)}</small>` : ""}
+                    </div>
                     <div class="pimv1-row-field"><span class="pimv1-pill ${row.is_bonus ? "pimv1-pill-bonus" : "pimv1-pill-normal"}">${row.is_bonus ? __("Bonus") : __("Purchase")}</span></div>
                     <div class="pimv1-row-field"><div class="pimv1-qty-wrap"><input class="pimv1-inline-input" type="number" min="0.001" step="0.001" value="${this.number(row.qty)}" data-index="${index}" data-inline-field="qty"><span class="pimv1-uom-inline">${this.escape(row.uom || "")}</span></div></div>
                     <div class="pimv1-row-field"><input class="pimv1-inline-input" type="number" min="0" step="0.01" value="${this.number(row.customer_price || row.printed_retail_price)}" data-index="${index}" data-inline-field="customer_price"></div>
@@ -2406,7 +2434,8 @@ all`,
                     <div class="pimv1-row-field"><div class="pimv1-row-actions"><button class="pimv1-icon-btn" type="button" title="${__("More")}" aria-label="${__("More")}" data-action="edit-row" data-index="${index}">⋯</button><button class="pimv1-icon-btn pimv1-danger" type="button" title="${__("Delete")}" aria-label="${__("Delete")}" data-action="delete-row" data-index="${index}">×</button></div></div>
                 </div>
             </div>
-        `).join("");
+        `;
+        }).join("");
         $body.html(header + rows);
         this.renderSummary();
     }
@@ -2739,6 +2768,7 @@ all`,
         const key = mapping[kind];
         if (!key) return;
         this.procurementLinks = this.procurementLinks || {};
+        if (this.procurementLinks[key] !== document.name) this.procurementMatchPreview = null;
         this.procurementLinks[key] = document.name;
         this.procurementLinks[`${key}_doctype`] = document.doctype;
         this.procurementLinks.updated_at = frappe.datetime.now_datetime();
@@ -2783,31 +2813,38 @@ all`,
     }
 
     async fetchProcurementMatchPreview(showAlert) {
-        const links = this.procurementLinks || {};
-        const hasLinks = ["purchase_request", "purchase_order", "purchase_receipt", "purchase_invoice"].some((key) => links[key]);
+        const links = { ...this.procurementLinks };
+        const keys = ["purchase_request", "purchase_order", "purchase_receipt", "purchase_invoice"];
+        const version = this.procurementMatchVersion = (this.procurementMatchVersion || 0) + 1;
+        const isCurrent = () => version === this.procurementMatchVersion &&
+            keys.every((key) => (this.procurementLinks || {})[key] === links[key]);
+        const hasLinks = keys.some((key) => links[key]);
         if (!hasLinks) {
             this.procurementMatchPreview = null;
             this.renderProcurementMatchPreview();
             return null;
         }
+        this.procurementMatchPreview = { refreshStatus: "pending" };
+        this.renderProcurementMatchPreview();
         try {
             const response = await frappe.call({
                 method: "pharma_erp.pharma_erp.page.purchase_invoice_management.purchase_invoice_management.get_procurement_match_preview",
                 args: { links: JSON.stringify(links) },
+                silent: true,
             });
-            this.procurementMatchPreview = response.message || null;
+            if (!isCurrent()) return null;
+            if (!response?.message) {
+                throw new Error("Empty procurement match preview response");
+            }
+            this.procurementMatchPreview = response.message;
             this.renderProcurementMatchPreview();
             if (showAlert) frappe.show_alert({ message: __("Procurement match preview refreshed."), indicator: "green" }, 4);
             return this.procurementMatchPreview;
         } catch (error) {
+            if (!isCurrent()) return null;
             console.error("Unable to load procurement match preview", error);
-            if (showAlert) {
-                frappe.msgprint({
-                    title: __("Procurement Match Preview"),
-                    message: this.escape(error.message || error),
-                    indicator: "red",
-                });
-            }
+            this.procurementMatchPreview = { refreshStatus: "failed" };
+            this.renderProcurementMatchPreview();
             return null;
         }
     }
@@ -2843,6 +2880,14 @@ all`,
         }).join("");
 
         const preview = this.procurementMatchPreview;
+        if (preview?.refreshStatus) {
+            const failed = preview.refreshStatus === "failed";
+            const message = failed
+                ? __("Allocation summary is stale. Check your connection, then click Refresh Match to try again.")
+                : __("Refreshing the allocation summary…");
+            $target.html(`<div class="pimv1-match-docs">${docsHtml}</div><div class="pimv1-help ${failed ? "text-warning" : ""}" role="status">${this.escape(message)}</div>`);
+            return;
+        }
         if (!preview) {
             $target.html(`<div class="pimv1-match-docs">${docsHtml}</div><div class="pimv1-help" style="margin-top:10px;">${__("Click Refresh Match to load quantities and amounts from the linked official drafts.")}</div>`);
             return;
@@ -2899,11 +2944,12 @@ all`,
                 <summary>${__("Show quantities and item-level matching details")}</summary>
                 <div class="pimv1-match-details-body">
                     <div class="pimv1-match-grid">
+                        ${preview.mixed_document_uoms ? `<p>${__("Linked documents use different UOMs. See the allocation and selected order quantities grouped by UOM above.")}</p>` : `
                         <div class="pimv1-match-box"><div class="pimv1-match-label">${__("Ordered Qty")}</div><div class="pimv1-match-value">${this.number(summary.ordered_qty)}</div></div>
                         <div class="pimv1-match-box"><div class="pimv1-match-label">${__("Received Qty")}</div><div class="pimv1-match-value">${this.number(summary.received_qty)}</div></div>
                         <div class="pimv1-match-box"><div class="pimv1-match-label">${__("Invoiced Qty")}</div><div class="pimv1-match-value">${this.number(summary.invoiced_qty)}</div></div>
                         <div class="pimv1-match-box"><div class="pimv1-match-label">${__("PO vs Receipt Qty")}</div><div class="pimv1-match-value">${this.number(summary.ordered_vs_received_qty)}</div></div>
-                        <div class="pimv1-match-box"><div class="pimv1-match-label">${__("Receipt vs Invoice Qty")}</div><div class="pimv1-match-value">${this.number(summary.received_vs_invoiced_qty)}</div></div>
+                        <div class="pimv1-match-box"><div class="pimv1-match-label">${__("Receipt vs Invoice Qty")}</div><div class="pimv1-match-value">${this.number(summary.received_vs_invoiced_qty)}</div></div>`}
                         <div class="pimv1-match-box"><div class="pimv1-match-label">${__("PO vs Invoice Amount")}</div><div class="pimv1-match-value">${this.money(summary.ordered_vs_invoiced_amount)}</div></div>
                     </div>
                     <div class="pimv1-match-table-wrap">
@@ -3075,10 +3121,10 @@ all`,
             overallLevel = "open";
         }
 
-        const requestNote = hasRequest
+        let requestNote = hasRequest
             ? `${__("Requested")}: <strong>${this.number(requestedQty)}</strong> · ${__("Ordered")}: <strong>${this.number(orderedQty)}</strong> · ${__("Remaining")}: <strong>${this.number(remainingToOrder)}</strong>`
             : __("No shortage/request source is linked to this cycle.");
-        const orderNote = hasOrder
+        let orderNote = hasOrder
             ? `${__("Ordered")}: <strong>${this.number(orderedQty)}</strong> · ${__("Received")}: <strong>${this.number(receivedQty)}</strong> · ${__("Remaining")}: <strong>${this.number(remainingToReceive)}</strong>`
             : __("Create or load a Purchase Order to choose supplier and ordered qty.");
         const receiptNote = hasReceipt
@@ -3088,10 +3134,49 @@ all`,
             ? this.escape(summary.status_label)
             : __("Stage status is read-only and based on linked Request / Order / Receipt / Invoice quantities.");
 
+        const byUom = (lines, fields) => {
+            const totals = new Map();
+            for (const line of lines) {
+                const uom = line.uom || "";
+                const values = totals.get(uom) || fields.map(() => 0);
+                fields.forEach(([key], index) => { values[index] += flt(line[key]); });
+                totals.set(uom, values);
+            }
+            return [...totals].map(([uom, values]) => fields.map(([, label], index) =>
+                `${label} <strong>${this.escape(String(Number(values[index].toFixed(6))))} ${this.escape(uom)}</strong>`
+            ).join(" · ")).join("<br>");
+        };
+        const allocation = preview?.request_allocation;
+        if (allocation) {
+            [requestValue, requestLevel] = {
+                full: [__("Fully Allocated"), "done"],
+                partial: [__("Partially Allocated"), "progress"],
+                open: [__("Open Request"), "open"],
+                over: [__("Over Allocated"), "attention"],
+            }[allocation.status];
+            requestNote = byUom(allocation.lines, [
+                ["requested", __("Requested")], ["draft", __("Draft allocation")],
+                ["submitted", __("Submitted allocation")], ["allocated", __("Total allocated")],
+                ["remaining", __("Remaining unallocated")],
+            ]);
+            if (!allocation.complete) requestNote += `<br>${__("Only lines in your purchasing scope are shown.")}`;
+        } else if (preview?.allocation_scope_denied) {
+            requestValue = __("Allocation Unavailable");
+            requestLevel = "muted";
+            requestNote = __("This Material Request is outside your purchasing scope.");
+        }
+        const order = preview?.selected_order;
+        if (order) {
+            orderValue = [__("Draft Purchase Order"), __("Submitted Purchase Order"), __("Cancelled Purchase Order")][order.docstatus];
+            orderNote = byUom(order.lines, [
+                ["quantity", __("PO quantity")], ["received", __("Received")], ["outstanding", __("Outstanding receipt")],
+            ]);
+        }
+
         return `
             <div class="pimv1-stage-summary" data-role="procurement-stage-status-summary">
-                ${stageCard(__("Request"), requestValue, requestNote, requestLevel)}
-                ${stageCard(__("Order"), orderValue, orderNote, orderLevel)}
+                ${stageCard(allocation ? __("Material Request Allocation") : __("Request"), requestValue, requestNote, requestLevel)}
+                ${stageCard(order ? __("Selected Purchase Order") : __("Order"), orderValue, orderNote, orderLevel)}
                 ${stageCard(__("Receipt"), receiptValue, receiptNote, receiptLevel)}
                 ${stageCard(__("Overall"), overallValue, overallNote, overallLevel)}
             </div>`;
@@ -3124,9 +3209,92 @@ all`,
         return configs[sourceType] || configs.purchase_request;
     }
 
+    async fetchProcurementSource(sourceType, sourceName, freeze = false) {
+        const response = await frappe.call({
+            method: "pharma_erp.pharma_erp.page.purchase_invoice_management.purchase_invoice_management.get_procurement_source_items",
+            args: { source_type: sourceType, source_name: sourceName },
+            type: "GET",
+            freeze,
+            freeze_message: __("Loading procurement source…"),
+        });
+        return response.message;
+    }
+
+    async loadStageOneRequest(name) {
+        const version = ++this.stageOneRequestVersion;
+        this.stageOneRequest = { message: __("Loading purchase request…") };
+        this.renderStageOneRequest();
+        try {
+            const loaded = await this.fetchProcurementSource("purchase_request", name);
+            if (version !== this.stageOneRequestVersion) return;
+            this.stageOneRequest = { loaded };
+        } catch (error) {
+            if (version !== this.stageOneRequestVersion) return;
+            this.stageOneRequest = { message: __("The purchase request could not be loaded. Check the document and your access.") };
+        }
+        this.renderStageOneRequest();
+    }
+
+    renderStageOneRequest() {
+        const target = this.$main.find("[data-role='stage-one-request']");
+        const state = this.stageOneRequest;
+        if (!state?.loaded) {
+            target.text(state?.message || "");
+            return;
+        }
+        const { document: request, items, warehouse } = state.loaded;
+        const formatQuantity = (value) => {
+            const amount = flt(value);
+            const decimalPlaces = amount.toFixed(6).split(".")[1].replace(/0+$/, "").length;
+            return format_number(amount, null, decimalPlaces);
+        };
+        const quantities = new Map();
+        for (const row of items) {
+            quantities.set(row.uom, (quantities.get(row.uom) || 0) + flt(row.source_qty));
+        }
+        const totals = [...quantities].map(([uom, amount]) => `${formatQuantity(amount)} ${uom || ""}`).join(" · ");
+        const canContinue = cint(request.docstatus) < 2 && items.some((row) => flt(row.remaining_qty) > 0);
+        target.html(`
+            <div class="rounded border p-3 mt-3">
+                <div class="d-flex flex-wrap align-items-start justify-content-between">
+                    <div>
+                        <h5>${__("Stage 1 · Request")} · ${this.escape(request.name)}</h5>
+                        <p class="mb-2">${this.escape(__(request.status))} · ${this.escape(warehouse || "—")}
+                            · ${__("Required date")} ${this.escape(request.schedule_date || "—")}</p>
+                    </div>
+                    ${canContinue ? `<button type="button" class="btn btn-default btn-sm mb-2" data-action="continue-stage-one-request">${__("Continue from Request")}</button>` : ""}
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm mb-2">
+                        <thead><tr><th>${__("Item")}</th><th>${__("Requested Quantity")}</th><th>${__("Warehouse")}</th><th>${__("Required date")}</th></tr></thead>
+                        <tbody>${items.map((row) => `<tr>
+                            <td>${this.escape(row.item_name || row.item_code)} · ${this.escape(row.item_code)}</td>
+                            <td>${this.escape(formatQuantity(row.source_qty))} ${this.escape(row.uom || "")}</td>
+                            <td>${this.escape(row.warehouse || "—")}</td>
+                            <td>${this.escape(row.schedule_date || request.schedule_date || "—")}</td>
+                        </tr>`).join("")}</tbody>
+                    </table>
+                </div>
+                <strong>${__("Total Requested")} · ${this.escape(totals || "—")}</strong>
+            </div>
+        `);
+    }
+
+    hasInvoiceWork() {
+        const textFields = ["supplier", "bill_no", "payment_classification", "taxes_and_charges", "additional_charge_account", "remarks"];
+        const amountFields = ["invoice_discount_percentage", "additional_charge_amount", "fraction_adjustment"];
+        const today = this.bootstrap.posting_date || frappe.datetime.get_today();
+        const nondefaultDate = ["posting_date", "bill_date", "due_date"].some((key) => this.value(key) && this.value(key) !== today);
+        const warehouse = this.value("warehouse");
+        return Boolean(this.rows.length || this.draftName || this.attachmentUrl || this.supplierInvoiceTotalManual ||
+            textFields.some((key) => this.value(key)) || amountFields.some((key) => flt(this.value(key))) || nondefaultDate ||
+            (warehouse && warehouse !== this.bootstrap.default_warehouse));
+    }
+
     async openProcurementSourcePicker(sourceType, preselectedName = "") {
         const config = this.procurementSourceConfig(sourceType);
         let loaded = null;
+        let loading = false;
         const dialog = new frappe.ui.Dialog({
             title: __("Load From {0}", [config.label]),
             size: "extra-large",
@@ -3137,7 +3305,8 @@ all`,
                     label: config.label,
                     options: config.doctype,
                     reqd: 1,
-                    get_query: () => ({ filters: { docstatus: ["<", 2] } }),
+                    get_query: () => ({ filters: sourceType === "purchase_request"
+                        ? { docstatus: ["<", 2], material_request_type: "Purchase" } : { docstatus: ["<", 2] } }),
                 },
                 {
                     fieldname: "replace_rows",
@@ -3149,16 +3318,42 @@ all`,
             ],
             primary_action_label: __("Load Items"),
             primary_action: async () => {
-                if (!loaded) {
-                    await loadSource();
-                    dialog.set_primary_action_label(__("Apply Selected Items"));
-                    return;
-                }
+                if (loading) return;
+                if (!loaded) return loadSource();
                 await applySelected();
             },
             secondary_action_label: __("Cancel"),
             secondary_action: () => dialog.hide(),
         });
+
+        const sourceWrapper = dialog.fields_dict.source_items_html.$wrapper;
+        const selectedQuantities = () => {
+            const selection = [];
+            sourceWrapper.find("[data-role='source-select']").each((_, checkbox) => {
+                const $checkbox = $(checkbox);
+                if (!$checkbox.prop("checked") || $checkbox.prop("disabled")) return;
+                const index = Number($checkbox.data("index"));
+                const row = loaded.items[index];
+                const qty = flt(sourceWrapper.find(`[data-role='source-qty'][data-index='${index}']`).val());
+                if (row?.item_code && qty > 0 && flt(row.remaining_qty) > 0) selection.push({ row, qty });
+            });
+            return selection;
+        };
+        const validSelection = () => {
+            const selection = selectedQuantities();
+            return selection.length > 0 && selection.every(({ row, qty }) => qty <= flt(row.remaining_qty));
+        };
+        const syncAction = () => {
+            const requestFull = sourceType === "purchase_request" && loaded?.items?.length &&
+                loaded.items.every((row) => flt(row.remaining_qty) <= 0);
+            const positive = !!loaded && cint(loaded.document.docstatus) < 2 && validSelection();
+            dialog.get_primary_btn().text(loaded && !requestFull ? __("Apply Selected Items") : __("Load Items"))
+                .prop("disabled", loading || (loaded ? !positive : !dialog.get_value("source_name")));
+            sourceWrapper.find("[data-role='source-availability']").text(requestFull ?
+                __("Purchase Request Fully Allocated. No additional purchase order can be created from this request.") :
+                loaded?.items?.length && !positive ? __("Select an item and enter a positive quantity within its remaining allocation.") : "");
+        };
+        sourceWrapper.on("input change", "[data-role='source-select'], [data-role='source-qty']", syncAction);
 
         const renderEmpty = (message) => {
             dialog.fields_dict.source_items_html.$wrapper.html(`<div class="pimv1-help" style="margin-top:12px;">${this.escape(message)}</div>`);
@@ -3180,6 +3375,7 @@ all`,
                 <div class="pimv1-help" style="margin:12px 0;">
                     ${__("Select the rows and quantities to continue into {0}. You can split one request/order into multiple later documents by loading only part of the quantity.", [config.nextLabel])}
                 </div>
+                <div class="text-muted mb-2" role="status" data-role="source-availability"></div>
                 <div style="max-height:420px; overflow:auto; border:1px solid var(--border-color); border-radius:10px;">
                     <table class="table table-bordered table-sm" style="margin:0; font-size:12px;">
                         <thead>
@@ -3193,13 +3389,19 @@ all`,
                                 <th style="width:110px;">${__("Suggested Qty")}</th>
                                 <th style="width:130px;">${__("Qty to Load")}</th>
                                 <th style="width:90px;">${__("UOM")}</th>
-                                <th style="width:120px;">${__("Rate")}</th>
+                                <th style="width:120px;">${sourceType === "purchase_request" ? __("Estimated PO Rate") : __("Rate")}</th>
                                 <th>${__("Warehouse")}</th>
                             </tr>
                         </thead>
                         <tbody>
                             ${rows.map((row, index) => {
                                 const remainingQty = flt(row.remaining_qty);
+                                const shortageLine = Boolean(row.shortage_allocation_revision);
+                                const quantityText = (value) => {
+                                    if (!shortageLine) return this.number(value);
+                                    const digits = (flt(value).toFixed(6).split(".")[1] || "").replace(/0+$/, "").length;
+                                    return format_number(flt(value), null, digits);
+                                };
 
                                 const currentStockQty = flt(row.current_stock_qty || 0);
                                 const suggestedQty = Math.max(0, Math.min(remainingQty, flt(row.suggested_qty_to_load !== undefined ? row.suggested_qty_to_load : remainingQty)));
@@ -3210,14 +3412,14 @@ all`,
                                 <tr data-source-index="${index}" class="${fullyConsumed ? "text-muted" : ""}">
                                     <td><input type="checkbox" data-role="source-select" data-index="${index}" ${fullyConsumed ? "disabled" : "checked"}></td>
                                     <td><strong>${this.escape(row.item_name || row.item_code)}</strong><br><span class="text-muted">${this.escape(row.item_code || "")}</span>${fullyConsumed ? `<br><span class="badge badge-default">${__("Fully Used")}</span>` : ""}</td>
-                                    <td>${this.number(row.source_qty || 0)}</td>
-                                    <td>${this.number(row.already_used_qty || 0)}</td>
-                                    <td><strong>${this.number(remainingQty)}</strong>${stockMessage ? `<span class="pimv1-stock-recheck ${this.escape(stockLevel)}">${this.escape(stockMessage)}</span>` : ""}</td>
-                                    <td>${this.number(currentStockQty)}</td>
-                                    <td><strong>${this.number(suggestedQty)}</strong></td>
-                                    <td><input class="form-control input-xs" type="number" step="0.001" min="0" max="${remainingQty}" data-role="source-qty" data-index="${index}" value="${fullyConsumed ? 0 : suggestedQty}" ${fullyConsumed ? "disabled" : ""}></td>
+                                    <td>${quantityText(row.source_qty || 0)}</td>
+                                    <td>${quantityText(row.already_used_qty || 0)}</td>
+                                    <td><strong>${quantityText(remainingQty)}</strong>${stockMessage ? `<span class="pimv1-stock-recheck ${this.escape(stockLevel)}">${this.escape(stockMessage)}</span>` : ""}</td>
+                                    <td>${quantityText(currentStockQty)}${shortageLine ? ` ${this.escape(row.current_stock_uom || "")}` : ""}</td>
+                                    <td><strong>${quantityText(suggestedQty)}</strong></td>
+                                    <td><input class="form-control input-xs" type="number" step="${shortageLine ? "any" : "0.001"}" min="0" max="${remainingQty}" data-role="source-qty" data-index="${index}" value="${fullyConsumed ? 0 : suggestedQty}" ${fullyConsumed ? "disabled" : ""}></td>
                                     <td>${this.escape(row.uom || "")}</td>
-                                    <td>${this.money(row.net_rate || row.supplier_base_price || 0)}</td>
+                                    <td>${sourceType === "purchase_request" ? this.escape(this.purchaseOrderEstimate(row) || "—") : this.money(row.net_rate || row.supplier_base_price || 0)}</td>
                                     <td>${this.escape(row.warehouse || "")}</td>
                                 </tr>`;
                             }).join("")}
@@ -3233,46 +3435,42 @@ all`,
                 frappe.msgprint({ title: config.label, message: __("Select a source document first."), indicator: "orange" });
                 return;
             }
-            const response = await frappe.call({
-                method: "pharma_erp.pharma_erp.page.purchase_invoice_management.purchase_invoice_management.get_procurement_source_items",
-                args: { source_type: sourceType, source_name: sourceName },
-                freeze: true,
-                freeze_message: __("Loading {0} items...", [config.label]),
-            });
-            loaded = response.message || null;
-            renderRows();
+            loading = true;
+            syncAction();
+            try {
+                const response = await this.fetchProcurementSource(sourceType, sourceName, true);
+                if (dialog.get_value("source_name") !== sourceName) return;
+                loaded = response;
+                renderRows();
+            } finally {
+                loading = false;
+                syncAction();
+            }
         };
 
         const applySelected = async () => {
             if (!loaded) return;
-            const selected = [];
-            const $wrapper = dialog.fields_dict.source_items_html.$wrapper;
-            $wrapper.find("[data-role='source-select']").each((_, checkbox) => {
-                const $checkbox = $(checkbox);
-                if (!$checkbox.prop("checked")) return;
-                const index = Number($checkbox.data("index"));
-                const row = { ...(loaded.items[index] || {}) };
-                const qty = flt($wrapper.find(`[data-role='source-qty'][data-index='${index}']`).val());
-                const remainingQty = flt(row.remaining_qty);
-                if (!row.item_code || qty <= 0) return;
-                if (remainingQty <= 0) return;
-                if (qty > remainingQty + 0.0001) {
-                    frappe.throw(__("Qty exceeds remaining quantity for {0}. Remaining: {1}", [row.item_name || row.item_code, remainingQty]));
-                }
-                row.qty = qty;
-                row.source_qty = flt(row.source_qty || remainingQty || row.qty);
-                row.already_used_qty = flt(row.already_used_qty || 0);
-                row.remaining_qty = remainingQty;
-                row.row_id = row.row_id || this.makeRowId();
-                this.recalculateRow(row);
-                selected.push(row);
-            });
-            if (!selected.length) {
-                frappe.msgprint({ title: config.label, message: __("Select at least one item row with quantity greater than zero."), indicator: "orange" });
+            if (cint(loaded.document.docstatus) === 2) {
+                frappe.msgprint(__("A cancelled document cannot be used to continue procurement."));
                 return;
             }
+            if (!validSelection()) return;
+            const selected = selectedQuantities().map(({ row, qty }) => {
+                const selectedRow = { ...row, qty, row_id: row.row_id || this.makeRowId() };
+                this.recalculateRow(selectedRow);
+                return selectedRow;
+            });
 
             const replaceRows = cint(dialog.get_value("replace_rows"));
+            if (sourceType === "purchase_request" && this.hasInvoiceWork()) {
+                const confirmed = await new Promise((resolve) => frappe.confirm(
+                    replaceRows
+                        ? __("Replace the current purchase rows and procurement links with this request? Save any invoice work first if you need to keep it.")
+                        : __("Add these rows and change the current procurement links to this request?"),
+                    () => resolve(true), () => resolve(false)
+                ));
+                if (!confirmed) return;
+            }
             if (loaded.company && this.controls.company) await this.controls.company.set_value(loaded.company);
             if (loaded.supplier && this.controls.supplier) await this.controls.supplier.set_value(loaded.supplier);
             if (loaded.warehouse && this.controls.warehouse) await this.controls.warehouse.set_value(loaded.warehouse);
@@ -3286,12 +3484,17 @@ all`,
             frappe.show_alert({ message: __("Loaded {0} item rows from {1}.", [selected.length, loaded.document.name]), indicator: "green" }, 6);
         };
 
+        dialog.fields_dict.source_name.df.onchange = () => {
+            loaded = null;
+            renderEmpty(__("Select a source document, then click Load Items."));
+            syncAction();
+        };
         renderEmpty(__("Select a source document, then click Load Items."));
         dialog.show();
+        syncAction();
         if (preselectedName) {
             await dialog.set_value("source_name", preselectedName);
             await loadSource();
-            dialog.set_primary_action_label(__("Apply Selected Items"));
         }
     }
 
@@ -3313,7 +3516,7 @@ all`,
         };
         const title = titleByKind[kind] || __("Procurement Draft");
         const needsSupplier = kind === "purchase_order" || kind === "purchase_receipt" || kind === "purchase_invoice";
-        const needsRate = kind === "purchase_order" || kind === "purchase_receipt" || kind === "purchase_invoice";
+        const needsRate = kind === "purchase_receipt" || kind === "purchase_invoice";
         const errors = [];
 
         if (!this.value("company")) errors.push(__("Company is required."));
@@ -3340,6 +3543,124 @@ all`,
         return true;
     }
 
+    showShortageOrderConflict(reason) {
+        if (this.shortageReviewDialog) return;
+        let reviewed = null;
+        let refreshing = false;
+        let closed = false;
+        const dialog = new frappe.ui.Dialog({
+            title: __("Purchase Request Has Changed"),
+            fields: [{
+                fieldname: "review",
+                fieldtype: "HTML",
+                options: reason === "contention" ?
+                    __("Another purchase update is in progress. Refresh and review before confirming again.") :
+                    __("Your changes were not saved. Refresh and review the latest quantities before confirming."),
+            }],
+            primary_action_label: __("Refresh & Review"),
+            primary_action: async () => {
+                if (closed || refreshing) return;
+                if (reviewed) {
+                    if (!reviewed.every(({ row, fresh }) => this.rows.includes(row) &&
+                        (row.material_request_item || row.source_detail) === fresh.material_request_item &&
+                        (row.material_request || row.source_name) === fresh.material_request &&
+                        row.item_code === fresh.item_code && row.warehouse === fresh.warehouse)) {
+                        reviewed = null;
+                        dialog.get_primary_btn().text(__("Refresh & Review"));
+                        dialog.fields_dict.review.$wrapper.text(__("The purchase lines changed. Refresh and review them again."));
+                        return;
+                    }
+                    for (const { row, fresh } of reviewed) {
+                        Object.assign(row, {
+                            shortage_allocation_revision: fresh.shortage_allocation_revision,
+                            source_qty: fresh.source_qty,
+                            already_used_qty: fresh.already_used_qty,
+                            remaining_qty: fresh.remaining_qty,
+                        });
+                    }
+                    this.shortageOrderAttempt = null;
+                    this.renderRows();
+                    dialog.hide();
+                    await this.fetchProcurementMatchPreview();
+                    return;
+                }
+                refreshing = true;
+                const button = dialog.get_primary_btn().prop("disabled", true);
+                try {
+                    const rows = (this.rows || []).filter((row) => row.shortage_allocation_revision);
+                    const requests = [...new Set(rows.map((row) => row.material_request || row.source_name))];
+                    const latest = new Map();
+                    for (const request of requests) {
+                        const loaded = await this.fetchProcurementSource("purchase_request", request);
+                        if (cint(loaded.document.docstatus) < 2) {
+                            for (const row of loaded.items) latest.set(row.material_request_item, row);
+                        }
+                    }
+                    if (closed) return;
+                    const compatible = [];
+                    const proposals = new Map();
+                    for (const row of rows) {
+                        const key = row.material_request_item || row.source_detail;
+                        proposals.set(key, (proposals.get(key) || 0) + flt(row.qty) * (flt(row.conversion_factor) || 1));
+                    }
+                    const summary = rows.map((row) => {
+                        const key = row.material_request_item || row.source_detail;
+                        const fresh = latest.get(key);
+                        const line = this.escape(row.item_name || row.item_code);
+                        if (!fresh?.shortage_allocation_revision || fresh.item_code !== row.item_code ||
+                            fresh.current_stock_uom !== row.current_stock_uom || fresh.warehouse !== row.warehouse ||
+                            fresh.material_request !== (row.material_request || row.source_name)) {
+                            return `<li>${line} · ${__("Reload this line from the Purchase Request picker.")}</li>`;
+                        }
+                        compatible.push({ row, fresh });
+                        const quantities = [fresh.source_qty, fresh.already_used_qty, fresh.remaining_qty, fresh.uom]
+                            .map((value) => this.escape(String(value)));
+                        const proposed = proposals.get(key);
+                        const allowed = flt(fresh.remaining_qty) * (flt(fresh.conversion_factor) || 1);
+                        const exceeds = proposed > allowed + 0.0000001;
+                        const displayQty = (qty) => this.escape(String(Number(qty.toFixed(6))));
+                        return `<li>${line} · ${__("Requested {0}, allocated {1}, remaining {2} {3}", quantities)}
+                            ${exceeds ? `<br><strong class="text-warning">${__("The proposed quantity exceeds the remaining allocation ({0} proposed, {1} available {2}). Adjust it before confirming again.", [displayQty(proposed), displayQty(allowed), this.escape(fresh.current_stock_uom || fresh.uom)])}</strong>` : ""}</li>`;
+                    });
+                    if (compatible.length && compatible.length === rows.length) {
+                        reviewed = compatible;
+                        button.text(__("Continue After Review"));
+                    }
+                    dialog.fields_dict.review.$wrapper.html(
+                        `<p>${reviewed ?
+                            __("Review the latest quantities, then continue to adjust or confirm from Purchase Management.") :
+                            __("Reload the unavailable lines from the Purchase Request picker before confirming.")}</p><ul>${summary.join("")}</ul>`
+                    );
+                } catch {
+                    if (!closed) dialog.fields_dict.review.$wrapper.text(
+                        __("The request is unavailable. Reload it from the Purchase Request picker before confirming.")
+                    );
+                } finally {
+                    refreshing = false;
+                    if (!closed) button.prop("disabled", false);
+                }
+            },
+            secondary_action_label: __("Cancel"),
+            secondary_action: () => dialog.hide(),
+        });
+        this.shortageReviewDialog = dialog;
+        dialog.onhide = () => {
+            closed = true;
+            reviewed = null;
+            this.shortageReviewDialog = null;
+        };
+        dialog.show();
+    }
+
+    setPurchaseOrderDraftInFlight(pending) {
+        this.purchaseOrderDraftInFlight = pending;
+        this.$main?.find("[data-action='create-purchase-order-draft']").prop("disabled", pending)
+            .text(pending ? __("Creating Purchase Order Draft…") : __("Create Draft"));
+        this.$purchaseOrderButton?.prop("disabled", pending).toggleClass("disabled", pending)
+            .attr("aria-disabled", String(pending))
+            .text(pending ? __("Creating Purchase Order Draft…") : __("Create Purchase Order Draft"));
+    }
+
     async createProcurementDraft(kind) {
         const labelByKind = {
             purchase_request: __("Purchase Request Draft"),
@@ -3360,14 +3681,54 @@ all`,
             return null;
         }
 
+        const purchaseOrder = kind === "purchase_order";
+        if (purchaseOrder && (this.purchaseOrderDraftInFlight || this.shortageReviewDialog)) return null;
         if (!this.validateProcurementDraft(kind)) return null;
 
+        const payload = this.procurementDraftPayload();
+        const shortageOrder = purchaseOrder && payload.items.some((row) => row.shortage_allocation_revision);
+        let requestPayload = JSON.stringify(payload);
+        let attempt = null;
+        if (shortageOrder) {
+            // Recording the successful PO changes its link in the editor. The
+            // reviewed request, quantities, supplier and prices define this intent.
+            const links = { ...payload.procurement_links };
+            delete links.purchase_order;
+            delete links.purchase_order_doctype;
+            delete links.updated_at;
+            const contents = JSON.stringify({ ...payload, procurement_links: links });
+            if (this.shortageOrderAttempt?.contents !== contents) {
+                const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+                    byte.toString(16).padStart(2, "0")).join("");
+                this.shortageOrderAttempt = { contents, request: JSON.stringify({ ...payload, shortage_order_token: token }) };
+            }
+            attempt = this.shortageOrderAttempt;
+            if (attempt.document) {
+                frappe.show_alert({ message: __("Opened the existing draft {0}.", [attempt.document.name]), indicator: "green" });
+                return attempt.document;
+            }
+            requestPayload = attempt.request;
+        }
+
+        if (purchaseOrder) this.setPurchaseOrderDraftInFlight(true);
+        let handled = false;
+        let saved = null;
         try {
             const response = await frappe.call({
                 method,
-                args: { payload: JSON.stringify(this.procurementDraftPayload()) },
+                args: { payload: requestPayload },
                 freeze: true,
                 freeze_message: __("Creating {0}...", [label]),
+                error_handlers: shortageOrder ? {
+                    PurchaseRequestChanged: (response) => {
+                        handled = true;
+                        this.showShortageOrderConflict(response?.shortage_review_reason);
+                    },
+                    PurchaseAllocationExceeded: (response) => {
+                        handled = true;
+                        frappe.msgprint(JSON.parse(response._server_messages || "[]"));
+                    },
+                } : undefined,
             });
             const message = response.message || {};
             const document = message.document || {};
@@ -3379,25 +3740,14 @@ all`,
                 });
                 return null;
             }
+            saved = document;
+            if (attempt) attempt.document = document;
             frappe.show_alert({
-                message: __("Created {0}: {1}", [label, document.name]),
+                message: message.reused ? __("Opened the existing draft {0}.", [document.name]) :
+                    __("Created {0}: {1}", [label, document.name]),
                 indicator: "green",
             }, 7);
             this.recordProcurementLink(kind, document);
-            await this.fetchProcurementMatchPreview();
-            // v0.7.58: keep the operator on Purchase & Invoice Management.
-            // Drafts are created in the background, linked to the current procurement cycle,
-            // and the match preview is refreshed instead of opening the ERPNext Form page.
-            const linkKeyByKind = {
-                purchase_request: "purchase_request",
-                purchase_order: "purchase_order",
-                purchase_receipt: "purchase_receipt",
-                purchase_invoice: "purchase_invoice",
-            };
-
-            if (typeof this.recordProcurementLink === "function" && linkKeyByKind[kind]) {
-                this.recordProcurementLink(linkKeyByKind[kind], document);
-            }
 
             if (kind === "purchase_invoice" && message.invoice) {
                 this.draftName = message.invoice.name || document.name;
@@ -3423,7 +3773,17 @@ all`,
             await this.refreshOpenProcurementDrafts({ silent: true });
             return document;
         } catch (error) {
+            if (handled) return null;
+            if (purchaseOrder && error?.responseJSON?._server_messages &&
+                ["ValidationError", "PermissionError", "LinkValidationError"].includes(error.responseJSON.exc_type)) return null;
             console.error("Purchase procurement draft creation failed", error);
+            if (saved) return saved;
+            if (purchaseOrder) {
+                frappe.msgprint({ title: label,
+                    message: __("The draft could not be confirmed. Retry with the same inputs if you did not receive a confirmation."),
+                    indicator: "red" });
+                return null;
+            }
             const message = error && error.message ? error.message : __("Draft creation failed. Check the browser console/server log for details.");
             frappe.msgprint({
                 title: label,
@@ -3431,6 +3791,8 @@ all`,
                 indicator: "red",
             });
             return null;
+        } finally {
+            if (purchaseOrder) this.setPurchaseOrderDraftInFlight(false);
         }
     }
 

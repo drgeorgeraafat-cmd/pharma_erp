@@ -1,0 +1,16 @@
+{
+ "doctype": "Page",
+ "module": "Pharma Erp",
+ "name": "shortage-management",
+ "page_name": "shortage-management",
+ "title": "Shortage Management",
+ "standard": "Yes",
+ "system_page": 0,
+ "roles": [
+  {"role": "Stock User"},
+  {"role": "Stock Manager"},
+  {"role": "Purchase User"},
+  {"role": "Purchase Manager"},
+  {"role": "System Manager"}
+ ]
+}

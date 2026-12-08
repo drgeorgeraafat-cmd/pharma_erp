@@ -16,3 +16,9 @@ This template is for the real catalogue after the Full Test Data Reset.
 - `image` should contain the uploaded product-image URL.
 - Items requiring a prescription must use `custom_requires_prescription = 1`.
 - Use `Online Catalog Publishing Readiness` before publication.
+
+## Production Item Master readiness
+
+- Verify that every production item uses **Box** as its default Stock UOM.
+- Verify that **Pack Size** (`custom_pack_size`) equals the number of sellable units in one Box. Check fractional Box handling in the existing POS workflow. With Pack Size 5, selling one strip deducts 0.2 Box.
+- Keep the synthetic Panadol Extra item with Stock UOM **Strip** out of the production Item Master. During test browsing, confirm that it displays as Strip and is excluded when a Box quantity condition is active.

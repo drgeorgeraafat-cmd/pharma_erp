@@ -1,0 +1,171 @@
+{
+ "doctype": "DocType",
+ "name": "Pharmacy Shortage",
+ "module": "Pharma Erp",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "track_changes": 1,
+ "field_order": [
+  "company",
+  "branch",
+  "warehouse",
+  "item_code",
+  "active_key",
+  "status",
+  "stock_uom",
+  "source",
+  "opening_reason",
+  "has_manual_qty",
+  "manual_qty",
+  "request_line",
+  "review_decision",
+  "alternative_item",
+  "reviewed_by",
+  "reviewed_at",
+  "review_note",
+  "closed_by",
+  "closed_at",
+  "close_reason"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "read_only": 1,
+   "options": "Company"
+  },
+  {
+   "fieldname": "branch",
+   "fieldtype": "Link",
+   "label": "Branch",
+   "read_only": 1,
+   "options": "Branch"
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "read_only": 1,
+   "options": "Warehouse",
+   "search_index": 1
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item Code",
+   "read_only": 1,
+   "options": "Item",
+   "search_index": 1
+  },
+  {
+   "fieldname": "active_key",
+   "fieldtype": "Data",
+   "label": "Active Key",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "read_only": 1,
+   "options": "Open\nReviewed\nClosed",
+   "search_index": 1
+  },
+  {
+   "fieldname": "stock_uom",
+   "fieldtype": "Link",
+   "label": "Stock Uom",
+   "read_only": 1,
+   "options": "UOM"
+  },
+  {
+   "fieldname": "source",
+   "fieldtype": "Select",
+   "label": "Source",
+   "read_only": 1,
+   "options": "Candidate\nManual"
+  },
+  {
+   "fieldname": "opening_reason",
+   "fieldtype": "Small Text",
+   "label": "Opening Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "has_manual_qty",
+   "fieldtype": "Check",
+   "label": "Has Manual Qty",
+   "read_only": 1
+  },
+  {
+   "fieldname": "manual_qty",
+   "fieldtype": "Float",
+   "label": "Manual Qty",
+   "read_only": 1,
+   "precision": "6"
+  },
+  {
+   "fieldname": "request_line",
+   "fieldtype": "Data",
+   "label": "Request Line",
+   "read_only": 1
+  },
+  {
+   "fieldname": "review_decision",
+   "fieldtype": "Select",
+   "label": "Review Decision",
+   "read_only": 1,
+   "options": "\nUse requested item\nApprove alternative\nReject alternative"
+  },
+  {
+   "fieldname": "alternative_item",
+   "fieldtype": "Link",
+   "label": "Alternative Item",
+   "read_only": 1,
+   "options": "Item"
+  },
+  {
+   "fieldname": "reviewed_by",
+   "fieldtype": "Link",
+   "label": "Reviewed By",
+   "read_only": 1,
+   "options": "User"
+  },
+  {
+   "fieldname": "reviewed_at",
+   "fieldtype": "Datetime",
+   "label": "Reviewed At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "review_note",
+   "fieldtype": "Small Text",
+   "label": "Review Note",
+   "read_only": 1
+  },
+  {
+   "fieldname": "closed_by",
+   "fieldtype": "Link",
+   "label": "Closed By",
+   "read_only": 1,
+   "options": "User"
+  },
+  {
+   "fieldname": "closed_at",
+   "fieldtype": "Datetime",
+   "label": "Closed At",
+   "read_only": 1
+  },
+  {
+   "fieldname": "close_reason",
+   "fieldtype": "Small Text",
+   "label": "Close Reason",
+   "read_only": 1
+  }
+ ],
+ "permissions": [],
+ "modified": "2026-12-04 12:00:00.000000"
+}

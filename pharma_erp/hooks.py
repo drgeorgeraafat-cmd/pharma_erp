@@ -258,6 +258,7 @@ after_request = [
 doctype_js = {
     "Item": "public/js/item_online_catalog.js",
     "Purchase Invoice": "public/js/purchase_invoice.js",
+    "Purchase Order": "public/js/shortage_purchase_order.js",
     "Batch": "public/js/batch_retail_label.js",
     "Internal Retail Price Lot": "public/js/internal_retail_price_lot.js",
     "Online Order Customer Notification": "public/js/online_order_customer_notification.js",
@@ -265,6 +266,21 @@ doctype_js = {
 }
 
 doc_events = {
+    "Purchase Order": {
+        "before_save": "pharma_erp.pharma_erp.shortage_purchase_order_events.validate_order",
+        "before_submit": "pharma_erp.pharma_erp.shortage_purchase_order_events.validate_order",
+        "before_update_after_submit": "pharma_erp.pharma_erp.shortage_purchase_order_events.validate_order",
+        "before_cancel": "pharma_erp.pharma_erp.shortage_purchase_order_events.release_order",
+        "on_trash": "pharma_erp.pharma_erp.shortage_purchase_order_events.release_order",
+    },
+    "Purchase Order Item": {
+        "before_insert": "pharma_erp.pharma_erp.shortage_purchase_order_events.protect_order_child",
+        "before_save": "pharma_erp.pharma_erp.shortage_purchase_order_events.protect_order_child",
+        "before_submit": "pharma_erp.pharma_erp.shortage_purchase_order_events.protect_order_child",
+        "before_update_after_submit": "pharma_erp.pharma_erp.shortage_purchase_order_events.protect_order_child",
+        "before_cancel": "pharma_erp.pharma_erp.shortage_purchase_order_events.protect_order_child",
+        "on_trash": "pharma_erp.pharma_erp.shortage_purchase_order_events.protect_order_child",
+    },
     "Item": {
         "validate": "pharma_erp.online_catalog_readiness.validate_item_online_catalog_selection",
         "on_update": "pharma_erp.website_item_publishing.sync_managed_website_item_from_item",
@@ -346,6 +362,11 @@ doc_events = {
         "validate": "pharma_erp.treasury_closing.validate_treasury_document_date",
         "before_cancel": "pharma_erp.treasury_closing.before_cancel_treasury_document",
     },
+}
+
+override_whitelisted_methods = {
+    "erpnext.controllers.accounts_controller.update_child_qty_rate":
+        "pharma_erp.pharma_erp.shortage_purchase_order_events.update_child_qty_rate",
 }
 
 # BEGIN PHARMA PURCHASE RISK SUBMIT GUARD V1.2.10

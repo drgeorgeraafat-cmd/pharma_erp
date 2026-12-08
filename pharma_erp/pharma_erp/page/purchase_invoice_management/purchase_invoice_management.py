@@ -17,6 +17,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, date_diff, flt, getdate, now_datetime, nowdate, escape_html
 
+from pharma_erp.pharma_erp import shortage_order_allocation
+
 from pharma_erp.purchase_management import (
     get_purchase_settings,
     get_retail_price_change_preview,
@@ -1366,6 +1368,8 @@ def get_item_context(
     warehouse: str | None = None,
     supplier: str | None = None,
 ):
+    from pharma_erp.pharma_erp import purchase_order_estimate as estimate
+
     _require_read_access()
     item_code = item_code or _resolve_item_code(search_value or "")
     if not item_code or not frappe.db.exists("Item", item_code):
@@ -1390,6 +1394,14 @@ def get_item_context(
     latest_all = _latest_purchase_rows(item_code)
     latest_supplier = _latest_purchase_rows(item_code, supplier) if supplier else []
     default_item_tax_template = _default_item_tax_template(item_code, company)
+    po_estimate = None
+    if company and frappe.has_permission("Company", "read", company):
+        actual = estimate.latest_actual_rates(company, [item_code]).get(item_code)
+        po_estimate = {
+            "rate": estimate.estimate_in_uom(actual, item.stock_uom, conversion_factor),
+            "currency": frappe.db.get_value("Company", company, "default_currency"),
+            "uom": purchase_uom,
+        }
     return {
         **dict(item),
         "item_code": item_code,
@@ -1400,6 +1412,7 @@ def get_item_context(
         "default_item_tax_rate": _item_tax_template_rate(default_item_tax_template),
         "latest_purchase": latest_all[0] if latest_all else None,
         "latest_supplier_purchase": latest_supplier[0] if latest_supplier else None,
+        "po_estimate": po_estimate,
         "purchase_history": latest_all,
         "risk": _purchase_risk_metrics(item_code, warehouse, 0),
     }
@@ -2529,7 +2542,7 @@ def _source_row_quantity(row) -> float:
     return 0.0
 
 
-def _enrich_procurement_items_from_linked_source(payload: frappe._dict, source_type: str) -> bool:
+def _enrich_procurement_items_from_linked_source(payload: frappe._dict, source_type: str, protected=()) -> bool:
     """Attach official ERPNext parent/child references before creating the next draft.
 
     Operators may create Request -> Order -> Receipt -> Invoice directly from the same
@@ -2556,6 +2569,8 @@ def _enrich_procurement_items_from_linked_source(payload: frappe._dict, source_t
     rows_by_item: dict[str, list[Any]] = {}
     rows_by_name: dict[str, Any] = {}
     for source_row in source_rows:
+        if source_row.get("name") in protected:
+            continue
         rows_by_item.setdefault(source_row.get("item_code"), []).append(source_row)
         if source_row.get("name"):
             rows_by_name[source_row.get("name")] = source_row
@@ -2566,6 +2581,9 @@ def _enrich_procurement_items_from_linked_source(payload: frappe._dict, source_t
 
     for raw in payload.get("items") or []:
         row = frappe._dict(dict(raw))
+        if protected and row.get("material_request") and row.get("material_request_item"):
+            enriched_items.append(row)
+            continue
         item_code = row.get("item_code")
         row_qty = abs(flt(row.get("qty")))
 
@@ -2748,10 +2766,8 @@ def _build_material_request_item(row: frappe._dict, default_warehouse: str, sche
     return _child_values("Material Request Item", values)
 
 
-def _build_purchase_order_item(row: frappe._dict, default_warehouse: str, schedule_date) -> dict[str, Any]:
+def _build_purchase_order_item(row: frappe._dict, default_warehouse: str, schedule_date, *, has_actual_rate: bool) -> dict[str, Any]:
     base = _procurement_item_base(row, default_warehouse)
-    calc = _calculate_row(row, 1)
-    rate = flt(calc.final_rate)
     values = {
         "item_code": base.item_code,
         "item_name": base.item_name,
@@ -2763,17 +2779,13 @@ def _build_purchase_order_item(row: frappe._dict, default_warehouse: str, schedu
         "conversion_factor": base.conversion_factor,
         "warehouse": base.warehouse,
         "schedule_date": schedule_date,
-        "price_list_rate": rate,
-        "rate": rate,
-        "base_rate": rate,
-        "amount": base.qty * rate,
-        "base_amount": base.qty * rate,
-        "discount_percentage": 0,
-        "discount_amount": 0,
-        "item_tax_template": row.get("item_tax_template") or None,
         "material_request": row.get("material_request") or None,
         "material_request_item": row.get("material_request_item") or None,
     }
+    if not has_actual_rate and (cint(row.get("is_bonus")) or flt(row.get("customer_price") or row.get("printed_retail_price")) > 0):
+        # Existing Purchase Management pricing is the fallback when an actual rate is unavailable.
+        rate = flt(_calculate_row(row, 1).final_rate)
+        values.update(price_list_rate=rate, rate=rate, discount_percentage=0, discount_amount=0)
     return _child_values("Purchase Order Item", values)
 
 
@@ -2953,7 +2965,14 @@ def get_procurement_match_preview(links):
         if not frappe.db.exists(doctype, name):
             missing.append({"kind": kind, "doctype": doctype, "name": name, "reason": "not_found"})
             continue
-        docs[kind] = frappe.get_doc(doctype, name)
+        doc = frappe.get_doc(doctype, name)
+        if not doc.has_permission("read"):
+            missing.append({"kind": kind, "doctype": doctype, "name": name, "reason": "no_permission"})
+            continue
+        if kind == "purchase_request" and doc.get("material_request_type") != "Purchase":
+            missing.append({"kind": kind, "doctype": doctype, "name": name, "reason": "invalid_source"})
+            continue
+        docs[kind] = doc
 
     item_map: dict[str, dict[str, Any]] = {}
     for kind, doc in docs.items():
@@ -3045,11 +3064,41 @@ def get_procurement_match_preview(links):
         summary["match_status"] = "matched"
         summary["status_label"] = "Matched"
 
+    request_allocation = None
+    allocation_scope_denied = False
+    selected_order = None
+    if request := docs.get("purchase_request"):
+        links_for_request = shortage_order_allocation.get_links([request.name], [row.name for row in request.items])
+        try:
+            protected = shortage_order_allocation.request_lines(request, links_for_request, READ_ROLES)
+        except frappe.PermissionError:
+            frappe.clear_last_message()
+            protected = {}
+            allocation_scope_denied = True
+        if protected:
+            request_allocation = shortage_order_allocation.request_allocation_summary(request, protected)
+            if order := docs.get("purchase_order"):
+                selected_order = {
+                    "name": order.name,
+                    "docstatus": cint(order.docstatus),
+                    "lines": [
+                        dict(uom=row.uom or row.stock_uom, quantity=flt(row.qty), received=flt(row.received_qty),
+                             outstanding=max(flt(row.qty) - flt(row.received_qty), 0))
+                        for row in order.items
+                    ],
+                }
+
     return {
         "documents": {kind: _match_doc_summary(doc) for kind, doc in docs.items()},
         "missing": missing,
         "summary": summary,
         "rows": rows,
+        "request_allocation": request_allocation,
+        "allocation_scope_denied": allocation_scope_denied,
+        "selected_order": selected_order,
+        "mixed_document_uoms": bool(request_allocation) and len({
+            row.uom for doc in docs.values() for row in doc.items if row.get("uom")
+        }) > 1,
     }
 
 
@@ -3571,7 +3620,7 @@ def _apply_source_stock_recheck(source_type: str, source_row: dict[str, Any]) ->
     source_row["stock_recheck_level"] = "none"
     source_row["stock_recheck_message"] = ""
 
-    if source_type != "purchase_request" or remaining_qty <= 0:
+    if source_type != "purchase_request" or source_row.get("shortage_allocation_revision") or remaining_qty <= 0:
         return
 
     if current_stock_qty >= remaining_qty:
@@ -3592,6 +3641,7 @@ def get_procurement_source_items(source_type: str, source_name: str):
     to carry forward into the current Purchase & Invoice Management page.
     """
     _require_read_access()
+    source_type = (source_type or "").strip()
     config = _source_doc_config(source_type)
     doctype = config["doctype"]
     source_name = (source_name or "").strip()
@@ -3599,6 +3649,19 @@ def get_procurement_source_items(source_type: str, source_name: str):
         frappe.throw(_("{0} was not found.").format(config["label"]))
     doc = frappe.get_doc(doctype, source_name)
     doc.check_permission("read")
+    if source_type == "purchase_request" and doc.get("material_request_type") != "Purchase":
+        frappe.throw(_("Choose a Material Request of type Purchase."))
+
+    allocations = {}
+    estimates = {}
+    if source_type == "purchase_request":
+        from pharma_erp.pharma_erp import purchase_order_estimate as estimate
+
+        links = shortage_order_allocation.get_links([doc.name], [row.name for row in doc.items])
+        confirmed = shortage_order_allocation.request_lines(doc, links, READ_ROLES)
+        allocations = shortage_order_allocation.allocation_states(confirmed)
+        estimates = estimate.latest_actual_rates(doc.company, (row.item_code for row in doc.items))
+        estimate_currency = frappe.db.get_value("Company", doc.company, "default_currency")
 
     items = []
     for row in doc.get("items") or []:
@@ -3609,12 +3672,27 @@ def get_procurement_source_items(source_type: str, source_name: str):
         source_qty = flt(source_row.get("qty"))
         if source_qty <= 0:
             continue
-        already_used_qty = _source_row_consumed_qty(source_type, doc.name, row.get("name") or "", item_code)
-        remaining_qty = max(source_qty - already_used_qty, 0)
+        state = allocations.get(row.name)
+        if state:
+            factor = float(row.conversion_factor)
+            already_used_qty = float(state.used)/factor
+            remaining_qty = float(state.remaining)/factor
+            source_row["shortage_allocation_revision"] = state.revision
+            source_row["current_stock_uom"] = row.stock_uom
+        else:
+            already_used_qty = _source_row_consumed_qty(source_type, doc.name, row.get("name") or "", item_code)
+            remaining_qty = max(source_qty - already_used_qty, 0)
         source_row["source_qty"] = source_qty
         source_row["already_used_qty"] = already_used_qty
         source_row["remaining_qty"] = remaining_qty
         source_row["qty"] = remaining_qty
+        if source_type == "purchase_request":
+            source_row["schedule_date"] = row.get("schedule_date")
+            source_row["po_estimate"] = {
+                "rate": estimate.estimate_in_uom(estimates.get(item_code), row.stock_uom, row.conversion_factor),
+                "currency": estimate_currency,
+                "uom": row.uom,
+            }
         source_row["is_fully_consumed"] = 1 if remaining_qty <= 0 else 0
         _apply_source_stock_recheck(source_type, source_row)
         items.append(source_row)
@@ -3623,7 +3701,7 @@ def get_procurement_source_items(source_type: str, source_name: str):
         "source_type": source_type,
         "target_kind": config["target"],
         "link_key": config["link_key"],
-        "document": _procurement_response(doc),
+        "document": {**_procurement_response(doc), "schedule_date": doc.get("schedule_date")},
         "linked_documents": _procurement_linked_documents(source_type, doc.name),
         "company": doc.get("company") or "",
         "supplier": doc.get("supplier") or "",
@@ -3663,14 +3741,25 @@ def create_purchase_request_draft(payload):
     return {"document": _procurement_response(doc)}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_purchase_order_draft(payload):
     """Create an ERPNext Purchase Order Draft from the current Purchase Management rows."""
+    with shortage_order_allocation.allocation_transaction():
+        return _create_purchase_order_draft(payload)
+
+
+def _create_purchase_order_draft(payload):
+    from pharma_erp.pharma_erp import purchase_order_estimate as estimate
+    from pharma_erp.pharma_erp.shortage_purchase_order_events import prepared_draft
+
     _require_document_create_access("Purchase Order")
     payload = _parse_payload(payload)
     _validate_procurement_payload(payload, require_supplier=True)
-    _enrich_procurement_items_from_linked_source(payload, "purchase_request")
-    _normalize_tax_templates(payload)
+    protected, selected = shortage_order_allocation.order_sources(payload, _linked_source_name(payload, "purchase_request"), READ_ROLES)
+    action, proposed = shortage_order_allocation.validate_draft(payload, selected)
+    if action and action.existing:
+        return {"document": _procurement_response(action.existing), "reused": True}
+    _enrich_procurement_items_from_linked_source(payload, "purchase_request", protected)
     schedule_date = _procurement_schedule_date(payload)
 
     doc = frappe.new_doc("Purchase Order")
@@ -3689,29 +3778,29 @@ def create_purchase_order_draft(payload):
     if doc.meta.has_field("remarks"):
         doc.remarks = payload.get("remarks") or _("Draft created from Purchase & Invoice Management.")
 
-    doc.set("items", [])
-    for source in payload.get("items") or []:
-        doc.append("items", _build_purchase_order_item(frappe._dict(source), payload.get("warehouse"), schedule_date))
-
-    _copy_tax_template(doc, payload.get("taxes_and_charges"), 1)
-    _ensure_item_tax_rows(doc, payload)
-    _apply_item_tax_overrides(doc, payload)
-    _append_additional_charge(
-        doc,
-        payload.get("additional_charge_account"),
-        flt(payload.get("additional_charge_amount")),
-        payload.get("additional_charge_description"),
-    )
-    invoice_discount = max(0.0, min(100.0, flt(payload.get("invoice_discount_percentage"))))
-    if invoice_discount:
-        doc.apply_discount_on = "Net Total"
-        doc.additional_discount_percentage = invoice_discount
+    sources = payload["items"]
+    rates = estimate.latest_actual_rates(doc.company, (row.get("item_code") for row in sources))
+    doc.set("items", [
+        _build_purchase_order_item(
+            frappe._dict(row), payload.get("warehouse"), schedule_date,
+            has_actual_rate=row.get("item_code") in rates and not cint(row.get("is_bonus")),
+        ) for row in sources
+    ])
     if hasattr(doc, "set_missing_values"):
         doc.set_missing_values()
+    estimate_rows = [item for item, source in zip(doc.items, sources) if not cint(source.get("is_bonus"))]
+    estimate.apply_estimates(doc, estimate_rows, rates)
+    doc.flags.purchase_management_estimates = (estimate_rows, rates)
     if hasattr(doc, "calculate_taxes_and_totals"):
         doc.calculate_taxes_and_totals()
-    doc.insert()
+    if action:
+        with prepared_draft(doc, proposed, protected):
+            doc.insert()
+    else:
+        doc.insert()
     doc.reload()
+    if action:
+        shortage_order_allocation.record_draft(action, doc, proposed, protected)
     return {"document": _procurement_response(doc)}
 
 
