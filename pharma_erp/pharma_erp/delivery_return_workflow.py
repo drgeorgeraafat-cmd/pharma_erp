@@ -2,6 +2,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, get_datetime, now_datetime, time_diff_in_seconds
 
+from pharma_erp.pharma_erp.driver_delivery_entitlement import _save_attempt_transition
 from pharma_erp.pharma_erp.delivery_collection import COLLECTION_PROOF_FIELD
 from pharma_erp.pharma_erp.delivery_custody import effective_shift
 
@@ -290,7 +291,7 @@ def _close_attempt_for_return(invoice, reason, notes, now):
     _set_if_field(attempt, "return_duration_mins", _duration_minutes(return_started, now))
     _set_if_field(attempt, "total_attempt_duration_mins", _duration_minutes(departure, now))
     _set_if_field(attempt, "is_current_attempt", 0)
-    attempt.save(ignore_permissions=True)
+    _save_attempt_transition(attempt, invoice, "full_return_close")
     _set_if_field(invoice, CURRENT_ATTEMPT_FIELD, "")
     return attempt.name
 
@@ -388,7 +389,7 @@ def request_customer_return(invoice, reason, notes=None, actor=None):
         _set_select_if_allowed(attempt, "delivery_issue", reason, fallback="Other")
         _set_if_field(attempt, "issue_reason", notes or reason)
         _set_if_field(attempt, "return_started_at", now)
-        attempt.save(ignore_permissions=True)
+        _save_attempt_transition(attempt, invoice, "full_return_start")
 
     try:
         from pharma_erp.pharma_erp.delivery_partial_return import ensure_full_return_request

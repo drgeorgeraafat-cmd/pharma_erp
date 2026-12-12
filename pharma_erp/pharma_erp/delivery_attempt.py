@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, get_datetime, now_datetime, time_diff_in_seconds
 
+from pharma_erp.pharma_erp import driver_delivery_entitlement as entitlement
+
 
 ATTEMPT_DOCTYPE = "Delivery Attempt"
 ADD_ON_PARENT_FIELD = "custom_parent_delivery_invoice"
@@ -266,6 +268,8 @@ def start_delivery_attempt(
     delivery_trip=None,
     delivery_trip_stop_row=None,
     trip_stop_sequence=None,
+    *,
+    compatibility=False,
 ):
     if not can_depart(parent_invoice):
         frappe.throw(
@@ -358,7 +362,10 @@ def start_delivery_attempt(
             "trip_stop_sequence",
             trip_stop_sequence or 0,
         )
-        attempt.insert(ignore_permissions=True)
+        if entitlement.deployment_enabled():
+            entitlement.insert_attempt(parent_invoice, attempt, "Compatibility" if compatibility else "Dispatch")
+        else:
+            attempt.insert(ignore_permissions=True)
 
     set_invoice_value(parent_invoice, CURRENT_ATTEMPT_FIELD, attempt.name if attempt else "")
     set_invoice_value(parent_invoice, ATTEMPT_COUNT_FIELD, attempt_number)
@@ -377,12 +384,20 @@ def _duration_minutes(start, end):
 
 
 def complete_delivery_attempt(parent_invoice):
-    now = now_datetime()
+    enabled = entitlement.deployment_enabled()
+    # Preserve the existing path until deployment is explicitly enabled.
+    now = None if enabled else now_datetime()
     attempt = get_current_attempt(parent_invoice)
 
     if not attempt and attempt_doctype_exists():
-        # Compatibility for an order that was already outside before this feature was installed.
-        attempt = start_delivery_attempt(parent_invoice)
+        # A synthesized attempt is not proof of physical departure.
+        attempt = start_delivery_attempt(parent_invoice, compatibility=True)
+
+    evidence = None
+    if enabled:
+        if not attempt:
+            frappe.throw(_("A successful delivery requires its current attempt."))
+        attempt, now, evidence = entitlement.complete_attempt_evidence(parent_invoice, attempt, now_datetime)
 
     duration = _duration_minutes(
         attempt.get("departure_time") if attempt else parent_invoice.get("custom_departure_time"),
@@ -397,7 +412,10 @@ def complete_delivery_attempt(parent_invoice):
         set_attempt_value(attempt, "delivery_duration_mins", duration)
         set_attempt_value(attempt, "total_attempt_duration_mins", duration)
         set_attempt_value(attempt, "is_current_attempt", 0)
-        attempt.save(ignore_permissions=True)
+        if evidence is not None:
+            entitlement.save_success(attempt, evidence)
+        else:
+            entitlement._save_attempt_transition(attempt, parent_invoice, "legacy_success")
 
     set_invoice_value(parent_invoice, CURRENT_ATTEMPT_FIELD, "")
     set_invoice_value(parent_invoice, "custom_delivery_time", now)
@@ -422,7 +440,7 @@ def request_add_on_return(parent_invoice, notes, delivery_user=None):
     attempt = get_current_attempt(parent_invoice)
     if not attempt:
         # Compatibility for old outside orders.
-        attempt = start_delivery_attempt(parent_invoice, delivery_user=delivery_user)
+        attempt = start_delivery_attempt(parent_invoice, delivery_user=delivery_user, compatibility=True)
 
     now = now_datetime()
     set_attempt_value(attempt, "attempt_status", "Returning to Pharmacy")
@@ -436,7 +454,7 @@ def request_add_on_return(parent_invoice, notes, delivery_user=None):
     set_attempt_value(attempt, "add_on_requested", 1)
     set_attempt_value(attempt, "add_on_request_notes", notes)
     set_attempt_value(attempt, "return_started_at", now)
-    attempt.save(ignore_permissions=True)
+    entitlement._save_attempt_transition(attempt, parent_invoice, "add_on_start")
 
     set_invoice_value(parent_invoice, ADD_ON_REQUESTED_FIELD, 1)
     set_invoice_value(parent_invoice, ADD_ON_REQUESTED_AT_FIELD, now)
@@ -507,7 +525,7 @@ def cancel_add_on_request(parent_invoice, reason=None, actor=None):
             "notes",
             "\n".join(value for value in (existing_notes, audit_note) if value),
         )
-        attempt.save(ignore_permissions=True)
+        entitlement._save_attempt_transition(attempt, parent_invoice, "add_on_cancel")
         parent_invoice.custom_delivery_status = "Out for Delivery"
     else:
         parent_invoice.custom_delivery_status = (
@@ -574,7 +592,7 @@ def finish_return_to_pharmacy(parent_invoice):
     set_attempt_value(attempt, "return_duration_mins", return_duration)
     set_attempt_value(attempt, "total_attempt_duration_mins", total_duration)
     set_attempt_value(attempt, "is_current_attempt", 0)
-    attempt.save(ignore_permissions=True)
+    entitlement._save_attempt_transition(attempt, parent_invoice, "add_on_close")
 
     set_invoice_value(parent_invoice, CURRENT_ATTEMPT_FIELD, "")
     set_invoice_value(parent_invoice, ADD_ON_STATUS_FIELD, "Returned to Pharmacy")
@@ -619,7 +637,7 @@ def mark_add_on_invoice_created(parent_invoice, add_on_invoice_name):
             if row.get("attempt_outcome") == "Returned for Add-on" and not row.get("add_on_invoice"):
                 attempt = frappe.get_doc(ATTEMPT_DOCTYPE, row.name)
                 set_attempt_value(attempt, "add_on_invoice", add_on_invoice_name)
-                attempt.save(ignore_permissions=True)
+                entitlement._save_attempt_transition(attempt, parent_invoice, "add_on_link")
                 break
 
 

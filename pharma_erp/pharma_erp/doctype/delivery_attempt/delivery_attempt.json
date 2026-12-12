@@ -43,7 +43,14 @@
   "section_break_zhia",
   "delivery_trip",
   "delivery_trip_stop_row",
-  "trip_stop_sequence"
+  "trip_stop_sequence",
+  "delivery_event_context",
+  "entitlement_root_invoice",
+  "entitlement_status",
+  "entitlement_rate",
+  "entitlement_currency",
+  "entitlement_tariff_revision",
+  "entitlement_unresolved_reason"
  ],
  "fields": [
   {
@@ -288,6 +295,78 @@
    "fieldtype": "Int",
    "label": "Trip Stop Sequence",
    "read_only": 1
+  },
+  {
+   "fieldname": "delivery_event_context",
+   "label": "Historical Delivery Context",
+   "fieldtype": "JSON",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "entitlement_root_invoice",
+   "label": "Entitlement Root Invoice",
+   "fieldtype": "Link",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "options": "Sales Invoice",
+   "unique": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "entitlement_status",
+   "label": "Driver Entitlement Status",
+   "fieldtype": "Select",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "options": "\nConfirmed\nUnresolved",
+   "hidden": 1
+  },
+  {
+   "fieldname": "entitlement_rate",
+   "label": "Driver Entitlement Rate",
+   "fieldtype": "Currency",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "precision": "2",
+   "default": "0",
+   "non_negative": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "entitlement_currency",
+   "label": "Driver Entitlement Currency",
+   "fieldtype": "Data",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "length": 3,
+   "hidden": 1
+  },
+  {
+   "fieldname": "entitlement_tariff_revision",
+   "label": "Entitlement Tariff Revision",
+   "fieldtype": "Data",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "length": 32,
+   "hidden": 1
+  },
+  {
+   "fieldname": "entitlement_unresolved_reason",
+   "label": "Unresolved Entitlement Reason",
+   "fieldtype": "Select",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "options": "\nMissing Driver Rate\nMissing Zone\nMissing Branch\nMissing Delivery Shift\nMissing Driver\nMissing Dispatch Evidence\nInvalid Chronology\nScope Conflict\nInvalid Currency\nMissing Rate Revision",
+   "hidden": 1
   }
  ],
  "grid_page_length": 50,
@@ -322,6 +401,11 @@
    "role": "Sales Manager",
    "share": 1,
    "write": 1
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "System Manager"
   }
  ],
  "row_format": "Dynamic",

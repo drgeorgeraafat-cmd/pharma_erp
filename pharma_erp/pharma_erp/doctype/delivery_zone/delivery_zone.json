@@ -20,7 +20,10 @@
   "small_order_delivery_fee",
   "free_delivery_above",
   "estimated_time_mins",
-  "notes"
+  "notes",
+  "driver_rate_configured",
+  "driver_delivery_rate",
+  "driver_rate_revision"
  ],
  "fields": [
   {
@@ -129,6 +132,36 @@
    "fieldname": "small_order_delivery_fee",
    "fieldtype": "Currency",
    "label": "Small Order Delivery Fee"
+  },
+  {
+   "fieldname": "driver_rate_configured",
+   "label": "Driver Rate Configured",
+   "fieldtype": "Check",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "default": "0"
+  },
+  {
+   "fieldname": "driver_delivery_rate",
+   "label": "Driver Delivery Rate",
+   "fieldtype": "Currency",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "precision": "2",
+   "default": "0",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "driver_rate_revision",
+   "label": "Driver Rate Revision",
+   "fieldtype": "Data",
+   "no_copy": 1,
+   "read_only": 1,
+   "permlevel": 1,
+   "length": 32,
+   "hidden": 1
   }
  ],
  "grid_page_length": 50,
@@ -152,6 +185,11 @@
    "role": "System Manager",
    "share": 1,
    "write": 1
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "System Manager"
   }
  ],
  "row_format": "Dynamic",

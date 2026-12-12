@@ -1,0 +1,15 @@
+{
+ "doctype": "Page",
+ "module": "Pharma Erp",
+ "name": "driver-delivery-summary",
+ "page_name": "driver-delivery-summary",
+ "title": "Driver Delivery Summary",
+ "standard": "Yes",
+ "system_page": 0,
+ "roles": [
+  {"role": "System Manager"},
+  {"role": "Sales Manager"},
+  {"role": "Accounts Manager"},
+  {"role": "Delivery Manager"}
+ ]
+}

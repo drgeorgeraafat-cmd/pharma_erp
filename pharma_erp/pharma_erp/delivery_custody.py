@@ -6,6 +6,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, now_datetime
 
+from pharma_erp.pharma_erp.driver_delivery_entitlement import guard_invoice_zone
+
 SETTLEMENT_FIELD = "custom_delivery_settlement"
 PARENT_INVOICE_FIELD = "custom_parent_delivery_invoice"
 HISTORY_ROLES = {"System Manager", "Sales Manager", "Accounts Manager", "Accounts User",
@@ -139,6 +141,7 @@ def guard_invoice_membership(doc, method=None):
             frappe.throw(_("Change the custody link through the delivery workflow."), frappe.PermissionError)
     if not before:
         return
+    guard_invoice_zone(doc, before)
     scope_changed = (
         doc.get("custom_delivery_boy") != before.get("custom_delivery_boy")
         or effective_shift(doc) != effective_shift(before)
