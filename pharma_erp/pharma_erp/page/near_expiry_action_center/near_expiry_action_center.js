@@ -16,6 +16,9 @@ class NearExpiryActionCenter {
         this.bootstrap = null;
         this.controls = {};
         this.loading = false;
+        this.exporting = false;
+        this.resultFilters = null;
+        this.pagination = null;
         this.initializing = false;
         this.methodBase = "pharma_erp.pharma_erp.page.near_expiry_action_center.near_expiry_action_center";
         this.mount();
@@ -33,6 +36,7 @@ class NearExpiryActionCenter {
                 .nea-filter-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px 10px; align-items:end; margin-bottom:12px; }
                 .nea-filter-box { min-width:0; }
                 .nea-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+                .nea-pagination { margin:10px 0; }
                 .nea-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:8px; margin:12px 0; }
                 .nea-card { border:1px solid var(--border-color); border-radius:8px; padding:10px 11px; background:var(--card-bg); min-height:68px; }
                 .nea-card-label { color:var(--text-muted); font-size:10px; text-transform:uppercase; letter-spacing:.03em; }
@@ -76,10 +80,21 @@ class NearExpiryActionCenter {
                 <div class="nea-actions">
                     <button class="btn btn-primary btn-sm" data-action="refresh">${__("Refresh")}</button>
                     <button class="btn btn-default btn-sm" data-action="reset">${__("Reset Filters")}</button>
+                    <span class="nea-actions" data-role="exports" style="display:none">
+                        <button class="btn btn-default btn-sm" data-export="page" data-format="csv">${__("Export Current Page CSV")}</button>
+                        <button class="btn btn-default btn-sm" data-export="page" data-format="xlsx">${__("Export Current Page XLSX")}</button>
+                        <button class="btn btn-default btn-sm" data-export="all" data-format="csv">${__("Export All Filtered CSV")}</button>
+                        <button class="btn btn-default btn-sm" data-export="all" data-format="xlsx">${__("Export All Filtered XLSX")}</button>
+                    </span>
                 </div>
                 <div class="nea-meta" data-role="meta"></div>
                 <div data-role="warnings"></div>
                 <div class="nea-cards" data-role="cards"></div>
+                <div class="nea-actions nea-pagination" data-role="pagination" style="display:none">
+                    <button class="btn btn-default btn-sm" data-action="previous">${__("Previous")}</button>
+                    <span data-role="page-summary" aria-live="polite"></span>
+                    <button class="btn btn-default btn-sm" data-action="next">${__("Next")}</button>
+                </div>
                 <div class="nea-table-wrap" data-role="table"></div>
             </div>
         `);
@@ -100,6 +115,13 @@ class NearExpiryActionCenter {
         this.$root.on("click", '[data-action="refresh"]', () => this.refresh());
         this.$root.on("click", '[data-action="reset"]', () => this.resetFilters());
         this.$root.on("click", "[data-row-action]", (event) => this.handleRowAction(event));
+        this.$root.on("click", '[data-action="previous"]', () => this.movePage(-1));
+        this.$root.on("click", '[data-action="next"]', () => this.movePage(1));
+        this.$root.on("click", "[data-export]", (event) => {
+            const { export: scope, format } = event.currentTarget.dataset;
+            this.download(scope, format);
+        });
+        this.$filters.on("change input", "input, select", () => this.updateOperatorControls());
     }
 
     async initialize() {
@@ -145,6 +167,10 @@ class NearExpiryActionCenter {
     buildFilters() {
         this.$filters.empty();
         this.controls = {};
+        const operator = this.bootstrap.operator_quantity_only;
+        this.$root.find('[data-role="exports"], [data-role="pagination"]').toggle(!!operator);
+        this.resultFilters = null;
+        this.pagination = null;
         const branchOptions = ["", ...(this.bootstrap.branches || [])].join("\n");
         const warehouseOptions = ["", ...(this.bootstrap.warehouses || []).map((r) => r.warehouse)].join("\n");
 
@@ -166,6 +192,20 @@ class NearExpiryActionCenter {
         this.makeControl("warehouse", {
             fieldname: "warehouse", label: __("Warehouse"), fieldtype: "Select", options: warehouseOptions,
         }, "");
+
+        if (operator) {
+            this.makeControl("oversight", {
+                fieldname: "oversight", label: __("Stock View"), fieldtype: "Select",
+                options: [
+                    { value: "expiry", label: __("Expiry Horizon") },
+                    { value: "disabled_positive", label: __("Disabled Batches with Positive Stock") },
+                ],
+                onchange: () => this.syncCustomHorizonVisibility(),
+            }, "expiry");
+            this.makeControl("page_size", {
+                fieldname: "page_size", label: __("Page Size"), fieldtype: "Select", options: "25\n50\n100",
+            }, "50");
+        }
 
         const defaultHorizon = cint(this.bootstrap.default_horizon_days) || 180;
         const defaultPreset = [30, 60, 90, 180].includes(defaultHorizon) ? String(defaultHorizon) : "Custom";
@@ -193,16 +233,17 @@ class NearExpiryActionCenter {
         }, "");
 
         this.makeControl("item_group", {
-            fieldname: "item_group", label: __("Item Group"), fieldtype: "Link", options: "Item Group",
+            fieldname: "item_group", label: __("Item Group"), fieldtype: operator ? "Data" : "Link", options: operator ? undefined : "Item Group",
         }, "");
         this.makeControl("item_code", {
-            fieldname: "item_code", label: __("Item"), fieldtype: "Link", options: "Item",
+            fieldname: "item_code", label: __("Item"), fieldtype: operator ? "Data" : "Link", options: operator ? undefined : "Item",
         }, "");
         this.makeControl("batch_no", {
-            fieldname: "batch_no", label: __("Batch"), fieldtype: "Link", options: "Batch",
+            fieldname: "batch_no", label: __("Batch"), fieldtype: operator ? "Data" : "Link", options: operator ? undefined : "Batch",
         }, "");
 
         this.syncCustomHorizonVisibility();
+        this.updateOperatorControls();
     }
 
     rebuildWarehouseControl() {
@@ -215,9 +256,12 @@ class NearExpiryActionCenter {
 
     syncCustomHorizonVisibility() {
         const isCustom = (this.controls.horizon_preset?.get_value() || "") === "Custom";
-        const control = this.controls.custom_horizon_days;
-        if (!control) return;
-        control.$wrapper.toggle(isCustom);
+        const expiry = this.controls.oversight?.get_value() !== "disabled_positive";
+        this.controls.custom_horizon_days?.$wrapper.toggle(expiry && isCustom);
+        for (const name of ["horizon_preset", "critical_days", "urgent_days", "status"]) {
+            this.controls[name]?.$wrapper.toggle(expiry);
+        }
+        this.updateOperatorControls();
     }
 
     horizonDays() {
@@ -227,20 +271,25 @@ class NearExpiryActionCenter {
     }
 
     filters() {
+        const oversight = this.controls.oversight?.get_value();
         return {
             branch: this.controls.branch?.get_value() || "",
             warehouse: this.controls.warehouse?.get_value() || "",
             horizon_days: this.horizonDays(),
             critical_days: cint(this.controls.critical_days?.get_value()),
             urgent_days: cint(this.controls.urgent_days?.get_value()),
-            status: this.controls.status?.get_value() || "",
+            status: oversight === "disabled_positive" ? "" : this.controls.status?.get_value() || "",
             item_group: this.controls.item_group?.get_value() || "",
             item_code: this.controls.item_code?.get_value() || "",
             batch_no: this.controls.batch_no?.get_value() || "",
+            ...(this.bootstrap.operator_quantity_only ? {
+                oversight: oversight || "expiry",
+                page_size: cint(this.controls.page_size?.get_value()) || 50,
+            } : {}),
         };
     }
 
-    async refresh() {
+    async refresh(page = 1) {
         if (this.loading) return;
         const filters = this.filters();
         if (!filters.branch) {
@@ -248,17 +297,82 @@ class NearExpiryActionCenter {
             return;
         }
         this.loading = true;
+        this.updateOperatorControls();
         this.page.set_indicator(__("Loading"), "orange");
         this.$table.html(`<div class="nea-empty">${__("Loading Near Expiry stock...")}</div>`);
         try {
-            const data = await this.call("get_action_center", filters);
+            const data = await this.call("get_action_center", this.bootstrap.operator_quantity_only ? { ...filters, page } : filters);
+            this.resultFilters = filters;
+            this.pagination = data.pagination || null;
             this.render(data);
             this.page.set_indicator(__("Read only"), "blue");
         } catch (error) {
+            this.resultFilters = null;
+            this.pagination = null;
+            if (this.bootstrap.operator_quantity_only) {
+                this.renderEmpty(__("Unable to load results. Check the filters and press Refresh."));
+            }
             this.page.clear_indicator();
             this.showError(error);
         } finally {
             this.loading = false;
+            this.updateOperatorControls();
+        }
+    }
+
+    currentOperatorFilters() {
+        return Boolean(this.resultFilters && JSON.stringify(this.resultFilters) === JSON.stringify(this.filters()));
+    }
+
+    updateOperatorControls() {
+        if (!this.bootstrap?.operator_quantity_only) return;
+        const current = !this.loading && this.currentOperatorFilters();
+        const p = this.pagination;
+        this.$root.find('[data-action="previous"]').prop("disabled", !current || !p?.has_previous);
+        this.$root.find('[data-action="next"]').prop("disabled", !current || !p?.has_next);
+        this.$root.find("[data-export]").prop("disabled", !current || this.exporting);
+        let summary = "";
+        if (this.loading) summary = __("Loading page...");
+        else if (!current && p) summary = __("Filters changed. Press Refresh to load the first page.");
+        else if (p?.total_matches) {
+            const first = (p.page - 1) * p.page_size + 1;
+            summary = __("Page {0} · {1}–{2} of {3}", [p.page, first,
+                Math.min(p.total_matches, first + p.page_size - 1), p.total_matches]);
+        }
+        this.$root.find('[data-role="page-summary"]').text(summary);
+    }
+
+    movePage(direction) {
+        if (!this.currentOperatorFilters()) return this.refresh();
+        const p = this.pagination;
+        if (direction < 0 ? p?.has_previous : p?.has_next) return this.refresh(p.page + direction);
+    }
+
+    async download(scope, format) {
+        if (!this.currentOperatorFilters() || this.loading || this.exporting) return;
+        const filters = { ...this.resultFilters, page: this.pagination.page };
+        const args = new URLSearchParams({ view: "expiry", format, export_scope: scope, filters: JSON.stringify(filters) });
+        this.exporting = true;
+        this.updateOperatorControls();
+        try {
+            const response = await fetch("/api/method/pharma_erp.pharma_erp.stock_operator_reports.export?" + args);
+            if (!response.ok) {
+                const payload = await response.json().catch(() => ({}));
+                const message = payload.exc_type === "ReportInputError" && typeof payload.message === "string"
+                    ? payload.message : __("Unable to export these results. Refresh the report and retry.");
+                throw new Error(message);
+            }
+            const url = URL.createObjectURL(await response.blob());
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = `near-expiry-${scope}.${format}`;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (error) {
+            this.showError(error);
+        } finally {
+            this.exporting = false;
+            this.updateOperatorControls();
         }
     }
 
@@ -280,12 +394,21 @@ class NearExpiryActionCenter {
     render(data) {
         this.renderMeta(data);
         this.renderWarnings(data.warnings || []);
-        this.renderCards(data.summary || {}, data.currency || this.bootstrap.currency || "");
+        if (this.bootstrap.operator_quantity_only) {
+            this.$cards.empty();
+        } else {
+            this.renderCards(data.summary || {}, data.currency || this.bootstrap.currency || "");
+        }
         this.renderTable(data.rows || [], data.currency || this.bootstrap.currency || "");
     }
 
     renderMeta(data) {
         const f = data.filters || {};
+        if (f.oversight === "disabled_positive") {
+            this.$meta.text(__("As of {0} · Disabled Batches with Positive Stock · Any expiry date",
+                [data.as_of_date || "—"]));
+            return;
+        }
         this.$meta.text(
             `${__("As of")}: ${data.as_of_date || "—"} • ${__("Horizon")}: ${f.horizon_days || "—"} ${__("days")} • ` +
             `${__("Critical")}: ≤${f.critical_days ?? "—"} • ${__("Urgent")}: ≤${f.urgent_days ?? "—"} • ${__("Mode")}: ${data.mode || "read_only_action_center"}`
@@ -320,6 +443,11 @@ class NearExpiryActionCenter {
     renderTable(rows, currency) {
         if (!rows.length) {
             this.renderEmpty(__("No stock with expiry inside the selected horizon was found for the current filters."));
+            return;
+        }
+
+        if (this.bootstrap.operator_quantity_only) {
+            this.renderOperatorRows(rows);
             return;
         }
 
@@ -378,6 +506,68 @@ class NearExpiryActionCenter {
         }).join("");
 
         this.$table.html(`<div class="nea-result-list">${body}</div>`);
+    }
+
+    renderOperatorRows(rows) {
+        const columns = [
+            ["item_name", __("Item")], ["item_code", __("Code")], ["batch_no", __("Batch")],
+            ["warehouse", __("Warehouse")], ["expiry_date", __("Expiry")], ["days_remaining", __("Days Left")],
+            ["expiry_status", __("Status")], ["stock_uom", __("Stock UOM")],
+            ["batch_disabled", __("Batch Disabled")],
+            ["physical_qty", __("Physical Qty")], ["sellable_qty", __("Eligible Qty")], ["quantity_basis", __("Availability Basis")],
+        ];
+        const table = $("<table>", { class: "table table-bordered table-sm" });
+        const head = $("<tr>").appendTo($("<thead>").appendTo(table));
+        columns.forEach(([, label]) => $("<th>", { scope: "col" }).text(label).appendTo(head));
+        $("<th>", { scope: "col" }).text(__("Details")).appendTo(head);
+        const body = $("<tbody>").appendTo(table);
+        rows.forEach((row) => {
+            const tr = $("<tr>").appendTo(body);
+            columns.forEach(([key]) => $("<td>").text(
+                key === "batch_disabled" ? (cint(row[key]) ? __("Yes") : __("No")) : (row[key] ?? "—")
+            ).appendTo(tr));
+            const actions = $("<td>").appendTo(tr);
+            [["item", __("Item")], ["batch", __("Batch")], ["ledger", __("Stock Ledger")]].forEach(([view, label]) => {
+                $("<button>", { type: "button", class: "btn btn-xs btn-default" }).text(label)
+                    .on("click", () => this.showScopedDetail(view, row)).appendTo(actions);
+            });
+        });
+        this.$table.empty().css("overflow-x", "auto").append(table);
+    }
+
+    showScopedDetail(view, row) {
+        const load = async (dates = {}) => {
+            const { message } = await frappe.call({
+                method: "pharma_erp.pharma_erp.stock_operator_reports.get_detail",
+                args: { view, warehouse: row.warehouse, item_code: row.item_code,
+                    batch_no: view === "item" ? "" : row.batch_no, ...dates },
+            });
+            const container = $("<div>").css("overflow-x", "auto");
+            const columns = view === "ledger"
+                ? ["posting_date", "stock_uom", "batch_no", "in_qty", "out_qty", "qty_after_transaction"]
+                : Object.keys(view === "item" ? message.item : message.batch);
+            const records = view === "ledger" ? message.rows : [view === "item" ? message.item : message.batch];
+            if (view === "ledger") {
+                $("<p>").text([message.warehouse, message.from_date, message.to_date].join(" · ")).appendTo(container);
+            }
+            const table = $("<table>", { class: "table table-bordered table-sm" }).appendTo(container);
+            const head = $("<tr>").appendTo($("<thead>").appendTo(table));
+            columns.forEach((key) => $("<th>").text(__(frappe.unscrub(key))).appendTo(head));
+            const body = $("<tbody>").appendTo(table);
+            records.forEach((entry) => {
+                const tr = $("<tr>").appendTo(body);
+                columns.forEach((key) => $("<td>").text(entry[key] ?? "—").appendTo(tr));
+            });
+            frappe.msgprint({ title: __("Scoped Stock Details"), message: container.prop("outerHTML"), wide: true });
+        };
+        if (view === "ledger") {
+            frappe.prompt([
+                { fieldname: "from_date", label: __("From Date"), fieldtype: "Date", reqd: 1, default: frappe.datetime.add_days(frappe.datetime.get_today(), -89) },
+                { fieldname: "to_date", label: __("To Date"), fieldtype: "Date", reqd: 1, default: frappe.datetime.get_today() },
+            ], (dates) => load(dates).catch((error) => this.showError(error)), __("Stock Ledger"), __("View"));
+        } else {
+            load().catch((error) => this.showError(error));
+        }
     }
 
     renderEmpty(message) {
@@ -448,6 +638,18 @@ class NearExpiryActionCenter {
     }
 
     showError(error) {
+        if (this.bootstrap?.operator_quantity_only) {
+            const payload = error?.responseJSON;
+            const message = payload?.exc_type === "ReportInputError" && typeof payload.message === "string"
+                ? payload.message
+                : error instanceof Error ? error.message : __("Unable to load the scoped stock result. Check the filters and try again.");
+            frappe.msgprint({
+                title: __("Near Expiry Action Center"),
+                message: this.esc(message),
+                indicator: "red",
+            });
+            return;
+        }
         console.error(error);
         frappe.msgprint({
             title: __("Near Expiry Action Center"),

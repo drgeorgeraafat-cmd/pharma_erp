@@ -751,7 +751,11 @@ override_doctype_class = {
     "Delivery Trip": "pharma_erp.pharma_erp.delivery_custody_access.CustodyDeliveryTrip",
     "File": "pharma_erp.pharma_erp.delivery_custody_access.CustodyFile",
 }
-auth_hooks = ["pharma_erp.pharma_erp.delivery_custody_access.authorize_driver_request"]
+auth_hooks = [
+    "pharma_erp.pharma_erp.delivery_custody_access.authorize_driver_request",
+    "pharma_erp.pharma_erp.stock_operator_access.authorize_operator_request",
+]
+extend_bootinfo = ["pharma_erp.pharma_erp.stock_operator_access.configure_operator_desk"]
 for _custody_event, _custody_handler in {
     "before_validate": "guard_invoice_membership",
     "before_update_after_submit": "guard_invoice_membership",

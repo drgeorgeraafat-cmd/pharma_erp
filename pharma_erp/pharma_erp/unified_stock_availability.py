@@ -447,6 +447,52 @@ def _item_stock_quantities(item, actual_qty, batches):
     return physical_qty, sellable_qty, normalized_qty(physical_qty - sellable_qty), blockers
 
 
+def _batch_source_sellable(batch, blockers):
+    return batch.physical_qty if batch and batch.sellable and not blockers else 0.0
+
+
+def get_batch_availability_metrics(*, batch_keys, branch, warehouse, operational_role, as_of_date):
+    """Use canonical Batch ATP for already-authorized sources in a single report request.
+
+    Like the Near Expiry single-Batch calls, this uses active reservations
+    without charging open orders. Transfers and transit cannot affect ATP.
+    """
+    batches_by_item = defaultdict(set)
+    for item_code, batch_no in batch_keys:
+        batches_by_item[item_code].add(batch_no)
+    if not batches_by_item:
+        return {}
+
+    context = _canonical_context(
+        branch=branch, operational_role=operational_role, submitted_warehouse=warehouse,
+    )
+    reserved_by_item = defaultdict(list)
+    for reservation in _active_sre_rows(("in", tuple(batches_by_item)), context.warehouse):
+        reserved_by_item[reservation.item_code].append(reservation)
+
+    result = {}
+    for item_code, batch_names in batches_by_item.items():
+        item = _item_row(item_code)
+        bin_row = _bin_row(item_code, context.warehouse)
+        sre_rows = reserved_by_item[item_code]
+        batches = _batch_rows(item_code, context.warehouse, sre_rows=sre_rows, as_of_date=as_of_date)
+        _, item_sellable, _, blockers = _item_stock_quantities(item, bin_row.actual_qty, batches)
+        item_reserved = normalized_qty(sum(_remaining_reservation(row) for row in sre_rows))
+        floor = _effective_safety_floor(item_code, context.warehouse, item).effective_safety_floor
+        by_batch = {batch.batch_no: batch for batch in batches}
+        for name in batch_names:
+            source_sellable = _batch_source_sellable(by_batch.get(name), blockers)
+            metrics = compute_availability_metrics(
+                item_sellable_qty=item_sellable,
+                source_sellable_qty=source_sellable,
+                item_reserved_qty=item_reserved,
+                source_reserved_qty=_batch_reserved_qty(sre_rows, name),
+                safety_floor=floor,
+            )
+            result[item_code, name] = dict(metrics, source_sellable_qty=source_sellable)
+    return result
+
+
 def get_warehouse_stock_quantities(items, warehouse):
     """Evaluate report stock for a bounded page of readable, warehouse-scoped items."""
     from pharma_erp.pharma_erp.sales_commitments import warehouse_commitments_for_items
@@ -670,7 +716,7 @@ def get_unified_stock_availability(
             source_metadata = {"expiry_date": None}
         else:
             source_physical_qty = batch.physical_qty
-            source_sellable_qty = batch.physical_qty if batch.sellable and not blockers else 0.0
+            source_sellable_qty = _batch_source_sellable(batch, blockers)
             if batch.disabled:
                 source_blockers.append("batch_disabled")
             if batch.expired:

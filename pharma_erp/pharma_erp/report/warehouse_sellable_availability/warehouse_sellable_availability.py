@@ -3,6 +3,7 @@ from frappe import _
 from frappe.desk.query_report import get_report_doc
 from frappe.utils import cint, flt, nowdate
 
+from pharma_erp.pharma_erp import stock_operator_access
 from pharma_erp.pharma_erp.unified_stock_availability import (
     _canonical_context,
     get_unified_stock_availability,
@@ -19,10 +20,11 @@ STATUS_FIELDS = {
 }
 
 
-def _columns():
+def _columns(*, include_item_name=False):
+    item_name = (("item_name", "Item Name", "Data"),) if include_item_name else ()
     return [{"fieldname": field, "label": _(label), "fieldtype": kind, "width": 155}
                for field, label, kind in (
-                   ("item_code", "Item", "Data"), ("warehouse", "Warehouse", "Data"),
+                   ("item_code", "Item", "Data"), *item_name, ("warehouse", "Warehouse", "Data"),
                    ("stock_uom", "Stock UOM", "Data"), ("physical_qty", "Physical Stock", "Float"),
                    ("blocked_qty", "Blocked", "Float"), ("open_order_qty", "Open Sales Orders", "Float"),
                    ("item_reserved_qty", "Active Reservations", "Float"),
@@ -31,6 +33,8 @@ def _columns():
                    ("available_to_promise", "Available to Promise", "Float"))]
 
 def execute(filters=None):
+    if stock_operator_access.operator_profile():
+        return operator_report(filters)
     filters = frappe._dict(filters or {})
     if not filters.branch:
         frappe.throw(_("Choose a branch."))
@@ -47,14 +51,17 @@ def execute(filters=None):
                           warehouse=warehouse, stock_uom=result["item"]["stock_uom"])]
 
 
-def _catalog_page(context, status, page):
-    # Use the Frappe Item list permission query before selecting the warehouse candidates.
-    readable = frappe.get_list(
-        "Item", filters={"disabled": 0, "is_stock_item": 1}, fields=["name"],
-        order_by="", limit_page_length=0, run=False,
-    )
-    # DB-API parameters belong to the outer query. Percent signs from Frappe's SQL are literal.
-    readable = readable.replace("%", "%%")
+def _catalog_page(context, status, page, *, scoped_operator=False, item_code=None):
+    if scoped_operator:
+        # This branch receives only the already validated canonical Sales context.
+        permitted = "item.disabled = 0 AND item.is_stock_item = 1"
+    else:
+        readable = frappe.get_list(
+            "Item", filters={"disabled": 0, "is_stock_item": 1}, fields=["name"],
+            order_by="", limit_page_length=0, run=False,
+        )
+        # DB-API parameters belong to the outer query.
+        permitted = "item.name IN (" + readable.replace("%", "%%") + ")"
     # These prefilters safely keep near-zero rows. Canonical normalization decides the final status.
     stock_prefilter = {
         "out_of_stock": "AND COALESCE(bin.actual_qty, 0) <= 0.000001",
@@ -62,7 +69,7 @@ def _catalog_page(context, status, page):
     }.get(status, "")
     return frappe.db.sql(
         f"""
-        SELECT item.name, item.stock_uom, item.has_batch_no, item.is_stock_item,
+        SELECT item.name, item.item_name, item.stock_uom, item.has_batch_no, item.is_stock_item,
                item.disabled, item.safety_stock, bin.actual_qty, bin.stock_uom AS bin_stock_uom
           FROM `tabItem` item
           LEFT JOIN `tabBin` bin ON bin.item_code = item.name AND bin.warehouse = %(warehouse)s
@@ -72,7 +79,8 @@ def _catalog_page(context, status, page):
                WHERE defaults.parenttype = 'Item' AND defaults.parentfield = 'item_defaults'
                  AND defaults.company = %(company)s AND defaults.default_warehouse = %(warehouse)s
           ) AS assignment ON assignment.parent = item.name
-         WHERE item.name IN ({readable})
+         WHERE {permitted}
+           AND (%(item_code)s IS NULL OR item.name = %(item_code)s)
            AND (item.end_of_life IS NULL OR item.end_of_life = '0000-00-00'
                 OR item.end_of_life > %(as_of_date)s)
            AND (bin.name IS NOT NULL OR assignment.parent IS NOT NULL)
@@ -82,6 +90,7 @@ def _catalog_page(context, status, page):
         """,
         {
             "warehouse": context.warehouse, "company": context.company, "as_of_date": nowdate(),
+            "item_code": item_code,
             "limit": PAGE_SIZE + 1,
             "offset": (page - 1) * PAGE_SIZE,
         },
@@ -123,9 +132,57 @@ def _branch_report(filters):
     return _columns(), rows, message
 
 
+@stock_operator_access.quantity_boundary
+def operator_report(filters):
+    from pharma_erp.pharma_erp.stock_operator_reports import WSA_KEYS, filters_dict, select_fields
+
+    access = stock_operator_access
+    filters = filters_dict(filters, ("company", "branch", "warehouse", "item_code", "stock_status", "catalog_page"))
+    context = access.scope(filters.get("company"), filters.get("branch"), filters.get("warehouse"), sales=True)
+    item_code = access.text_filter(filters.get("item_code")) or None
+    status = access.text_filter(filters.get("stock_status"), "all")
+    page = access.bounded_int(filters.get("catalog_page"), 1, 1, 250)
+    if status not in STATUS_FIELDS:
+        access.deny()
+
+    if item_code:
+        if not _catalog_page(context, "all", 1, scoped_operator=True, item_code=item_code):
+            access.deny()
+        availability = get_unified_stock_availability(
+            item_code=item_code, branch=context.branch, operational_role="Sales", warehouse=context.warehouse,
+            include_open_orders=True, enforce_permissions=False,
+        )
+        row = dict(availability["quantities"], item_code=item_code,
+                   item_name=availability["item"]["item_name"],
+                   warehouse=context.warehouse, stock_uom=availability["item"]["stock_uom"])
+        return _columns(include_item_name=True), [select_fields(row, WSA_KEYS)], ""
+
+    candidates = _catalog_page(context, status, page, scoped_operator=True)
+    items = candidates[:PAGE_SIZE]
+    quantities = get_warehouse_stock_quantities(items, context.warehouse)
+    field = STATUS_FIELDS[status]
+    rows = [
+        select_fields(dict(quantities[item.name], item_code=item.name, warehouse=context.warehouse,
+                           item_name=item.item_name,
+                           stock_uom=item.stock_uom or item.bin_stock_uom), WSA_KEYS)
+        for item in items if field is None or quantities[item.name][field] <= 0
+    ]
+    message = _("Catalog page {0}. {1} items checked, {2} match the stock status.").format(page, len(items), len(rows))
+    if len(candidates) > PAGE_SIZE:
+        message += " " + _("More candidates are available on the next catalog page.")
+    return _columns(include_item_name=True), rows, message
+
+
 @frappe.whitelist()
 def search_items(doctype, txt, searchfield="name", start=0, page_len=20, filters=None, **kwargs):
     """Use the POS matcher, keeping report search within the caller's readable items."""
+    if stock_operator_access.operator_profile():
+        from pharma_erp.pharma_erp.stock_operator_reports import filters_dict, wsa_search
+        if doctype != "Item":
+            stock_operator_access.deny()
+        return stock_operator_access.quantity_boundary(wsa_search)(
+            txt, filters_dict(filters, ("branch",)).get("branch"), start, page_len)
+
     from pharma_erp.pharma_erp.page.pharmacy_pos.api import search_items_for_warehouse
 
     filters = frappe.parse_json(filters) if isinstance(filters, str) else filters

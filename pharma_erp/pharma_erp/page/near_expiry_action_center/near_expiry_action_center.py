@@ -24,6 +24,9 @@ def get_action_center(
     critical_days=None,
     urgent_days=None,
     status=None,
+    page=None,
+    page_size=None,
+    oversight=None,
 ):
     return get_near_expiry_action_center(
         branch=branch,
@@ -35,4 +38,7 @@ def get_action_center(
         critical_days=critical_days,
         urgent_days=urgent_days,
         status=status or "",
+        page=page,
+        page_size=page_size,
+        oversight=oversight,
     )

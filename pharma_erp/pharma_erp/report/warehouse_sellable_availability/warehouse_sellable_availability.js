@@ -2,8 +2,9 @@
     const name = "Warehouse Sellable Availability";
     const query = "pharma_erp.pharma_erp.report.warehouse_sellable_availability.warehouse_sellable_availability.search_items";
     const panelClass = "pharma-warehouse-availability";
+    const operator = frappe.user.has_role("Pharmacy Stock Operator");
     const primary = ["physical_qty", "committed_qty", "available_to_promise"];
-    const context = ["item_code", "warehouse", "stock_uom"];
+    const context = operator ? ["item_code", "item_name", "warehouse", "stock_uom"] : ["item_code", "warehouse", "stock_uom"];
 
     const css = `
         .pharma-warehouse-availability ~ * { display: none !important; }
@@ -137,7 +138,23 @@
             toggle.setAttribute("aria-pressed", String(table));
         });
         toggle.setAttribute("aria-pressed", String(branchView));
-        panel.append(toggle, buildTable(columns, report.data));
+        panel.append(toggle);
+        if (operator) {
+            [["csv", __("Download CSV")], ["xlsx", __("Download XLSX")]].forEach(([format, label]) => {
+                const download = document.createElement("button");
+                download.type = "button";
+                download.className = "btn btn-default btn-xs";
+                download.textContent = label;
+                download.addEventListener("click", () => {
+                    const params = new URLSearchParams({
+                        view: "wsa", format, filters: JSON.stringify(report.get_filter_values()),
+                    });
+                    window.location.assign("/api/method/pharma_erp.pharma_erp.stock_operator_reports.export?" + params);
+                });
+                panel.append(download);
+            });
+        }
+        panel.append(buildTable(columns, report.data));
         wrapper.prepend(panel);
     }
 
@@ -152,7 +169,8 @@
 
     frappe.query_reports[name] = {
         filters: [
-            {fieldname: "branch", label: __("Branch"), fieldtype: "Link", options: "Branch", reqd: 1,
+            {fieldname: "branch", label: __("Branch"), fieldtype: operator ? "Select" : "Link",
+                options: operator ? "Main Branch" : "Branch", default: operator ? "Main Branch" : undefined, reqd: 1,
                 on_change(report) {
                     const input = report.get_filter("item_code", false)?.$input;
                     if (input) input.cache = {};
@@ -160,6 +178,8 @@
                 }},
             {fieldname: "item_code", label: __("Item"), fieldtype: "Link", options: "Item",
                 only_select: 1,
+                // The scoped lookup and report validate the selected Item server-side.
+                ignore_link_validation: operator,
                 get_query() {
                     return {query, filters: {branch: frappe.query_report.get_filter_value("branch")}};
                 }},

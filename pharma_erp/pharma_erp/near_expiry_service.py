@@ -132,19 +132,21 @@ def classify_expiry(
     today = getdate(as_of_date or nowdate())
     expiry = getdate(expiry_date)
     days_remaining = date_diff(expiry, today)
+    return {"status": _classify_expiry_days(days_remaining, horizon, critical, urgent), "days_remaining": days_remaining}
 
+
+def _classify_expiry_days(days_remaining, horizon, critical, urgent):
+    if days_remaining is None:
+        return "No Expiry"
     if days_remaining < 0:
-        status = "Expired"
-    elif days_remaining <= critical:
-        status = "Critical"
-    elif days_remaining <= urgent:
-        status = "Urgent"
-    elif days_remaining <= horizon:
-        status = "Near Expiry"
-    else:
-        status = "Safe"
-
-    return {"status": status, "days_remaining": days_remaining}
+        return "Expired"
+    if days_remaining <= critical:
+        return "Critical"
+    if days_remaining <= urgent:
+        return "Urgent"
+    if days_remaining <= horizon:
+        return "Near Expiry"
+    return "Safe"
 
 
 def _visible_branch_names(company: str) -> list[str]:
@@ -233,6 +235,10 @@ def _sellable_role_map(company: str, branches: set[str]) -> dict[tuple[str, str]
 
 
 def get_bootstrap(branch: str | None = None) -> dict[str, Any]:
+    from . import stock_operator_access
+    if stock_operator_access.operator_profile():
+        from .stock_operator_reports import expiry_bootstrap
+        return stock_operator_access.quantity_boundary(expiry_bootstrap)(branch)
     _require_read_access()
     company = _default_company()
     if not company:
@@ -447,12 +453,26 @@ def get_near_expiry_action_center(
     urgent_days: int | str | None = None,
     status: str = "",
     as_of_date=None,
+    page=None,
+    page_size=None,
+    oversight=None,
 ) -> dict[str, Any]:
     """Return read-only Near Expiry operational rows.
 
     Warehouse/Stock Ledger semantics remain authoritative. No Location Balance is
     consulted for stock truth and this function never mutates stock/accounting data.
     """
+
+    from . import stock_operator_access
+    if stock_operator_access.operator_profile():
+        from .stock_operator_reports import expiry_rows
+        if as_of_date is not None:
+            stock_operator_access.deny()
+        return stock_operator_access.quantity_boundary(expiry_rows)(
+            branch, warehouse, item_group, item_code, batch_no,
+            horizon_days, critical_days, urgent_days, status,
+            page=page, page_size=page_size, oversight=oversight,
+        )
 
     _require_read_access()
     company = _default_company()
