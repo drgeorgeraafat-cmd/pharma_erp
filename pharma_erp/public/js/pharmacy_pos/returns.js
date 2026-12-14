@@ -5,6 +5,7 @@ window.ReturnsManager = {
     },
 
     async open(options = {}) {
+        PaymentManager.assertOpenShift();
         if (!PaymentManager.modes.length) await PaymentManager.loadModes();
         const dialog = new frappe.ui.Dialog({
             title: __("Sales Return"),
@@ -13,6 +14,7 @@ window.ReturnsManager = {
             primary_action_label: __("Create Return"),
             primary_action: async () => {
                 try {
+                    PaymentManager.assertOpenShift();
                     const data = this.collect(dialog);
                     dialog.get_primary_btn().prop("disabled", true);
                     const result = await PharmacyAPI.createSalesReturn(data);
@@ -227,7 +229,7 @@ window.ReturnsManager = {
         const holder = root.querySelector("#manual-return-items");
         if (!dialog.__manualItems.length) {
             holder.innerHTML = '<div class="empty-state">Search and add returned items.</div>';
-            root.querySelector("#manual-return-settlement").innerHTML = this.settlementHtml();
+            root.querySelector("#manual-return-settlement").innerHTML = this.settlementHtml(false, false, this.standaloneCreditOnly(dialog));
             this.bindSettlement(root.querySelector("#manual-return-settlement"), dialog);
             return;
         }
@@ -287,12 +289,17 @@ window.ReturnsManager = {
             tr.querySelector(".manual-rate")?.addEventListener("input", e => { item.rate = flt(e.target.value); this.updateReturnTotal(dialog); });
             tr.querySelector(".remove-manual-item")?.addEventListener("click", () => { dialog.__manualItems.splice(cint(tr.dataset.index), 1); this.renderManualItems(dialog); });
         });
-        root.querySelector("#manual-return-settlement").innerHTML = this.settlementHtml();
+        root.querySelector("#manual-return-settlement").innerHTML = this.settlementHtml(false, false, this.standaloneCreditOnly(dialog));
         this.bindSettlement(root.querySelector("#manual-return-settlement"), dialog);
         this.updateReturnTotal(dialog);
     },
 
-    settlementHtml(applyToOriginal = false, reviewRequired = false) {
+    standaloneCreditOnly(dialog) {
+        return dialog.__returnMode === "without_invoice"
+            && PharmacyPOS.state.settings.can_direct_standalone_refund !== true;
+    },
+
+    settlementHtml(applyToOriginal = false, reviewRequired = false, creditOnly = false) {
         if (reviewRequired) {
             return `<div class="payment-section return-settlement-section" role="alert">
                 <strong>${__("Finance review required")}</strong>
@@ -307,7 +314,8 @@ window.ReturnsManager = {
             </div>`;
         }
         return `<div class="payment-section return-settlement-section">
-            <label class="checkbox-label"><input class="keep-return-credit" type="checkbox"> Keep refund as Customer Credit</label>
+            <label class="checkbox-label"><input class="keep-return-credit" type="checkbox" ${creditOnly ? "checked disabled" : ""}> ${__("Keep refund as Customer Credit")}</label>
+            ${creditOnly ? `<p>${__("A manager must approve and create a direct refund without the original invoice.")}</p>` : ""}
             <div class="cash-customer-credit-warning is-hidden" role="alert">
                 <strong>${__("Cash Customer warning")}</strong>
                 <span>${__("Cash Customer is a generic walk-in account and does not identify the real shopper. Any retained credit will be posted to this shared customer account.")}</span>
@@ -317,7 +325,7 @@ window.ReturnsManager = {
                 <textarea class="cash-credit-note form-control" maxlength="500" placeholder="${__("Enter customer reference, mobile, supervisor approval, and reason for retaining the refund as credit.")}"></textarea>
                 <small>${__("This note is saved on the Credit Note for audit and follow-up.")}</small>
             </div>
-            <div class="return-refund-area"><div class="payment-section-title"><h5>Refund Methods</h5><button type="button" class="add-refund-row btn btn-sm btn-default">+ Add Method</button></div><table class="table table-bordered compact-table"><thead><tr><th>Mode</th><th>Amount</th><th></th></tr></thead><tbody class="refund-rows"></tbody></table></div>
+            ${creditOnly ? "" : `<div class="return-refund-area"><div class="payment-section-title"><h5>Refund Methods</h5><button type="button" class="add-refund-row btn btn-sm btn-default">+ Add Method</button></div><table class="table table-bordered compact-table"><thead><tr><th>Mode</th><th>Amount</th><th></th></tr></thead><tbody class="refund-rows"></tbody></table></div>`}
             <div class="return-total-line">Estimated Return: <strong class="estimated-return-total">0.00</strong></div>
         </div>`;
     },
@@ -448,7 +456,7 @@ window.ReturnsManager = {
         const settlement = view.querySelector(".return-settlement-section");
         const applyToOriginal = dialog.__returnMode === "against_invoice"
             && Boolean(dialog.__returnInvoice?.apply_to_original_invoice);
-        const keepAsCredit = !applyToOriginal && settlement.querySelector(".keep-return-credit")?.checked ? 1 : 0;
+        const keepAsCredit = !applyToOriginal && (this.standaloneCreditOnly(dialog) || settlement.querySelector(".keep-return-credit")?.checked) ? 1 : 0;
         const cashCustomerCredit = keepAsCredit && this.isDefaultCashCustomer(dialog);
         const customerCreditNote = settlement.querySelector(".cash-credit-note")?.value?.trim() || "";
         if (cashCustomerCredit && !customerCreditNote) {

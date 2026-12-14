@@ -716,6 +716,10 @@ window.InvoiceManager = {
 
     async save(submit, options = {}) {
         if (this.saving) return;
+        const autoPrint = submit && PharmacyPOS.state.autoPrint;
+        const receiptWindow = autoPrint && navigator.userActivation?.isActive ? window.open("about:blank", "_blank") : null;
+        if (receiptWindow) receiptWindow.opener = null;
+        let preparedReceipt = false;
         try {
             if (PharmacyPOS.state.customerReservation && !submit) {
                 frappe.throw(
@@ -735,7 +739,7 @@ window.InvoiceManager = {
             this.lastInvoice = result;
             PharmacyPOS.state.currentDraftName = result.docstatus === 0 ? result.name : null;
             PharmacyPOS.setStatus(`${result.name} ${options.hold ? __("Held") : (submit ? __("Submitted") : __("Saved"))}`, "success");
-            this.printButton.disabled = false;
+            this.printButton.disabled = result.docstatus !== 1;
             frappe.show_alert({
                 message: result.is_add_on
                     ? `${result.name} ${__("created as Add-on for")} ${result.parent_delivery_invoice}`
@@ -761,12 +765,16 @@ window.InvoiceManager = {
                 });
             }
 
-            if (submit && PharmacyPOS.state.autoPrint) this.print();
+            if (autoPrint && result.docstatus === 1) {
+                PrintManager.printInvoice(result.name, true, receiptWindow);
+                preparedReceipt = true;
+            }
             if (options.clearAfter || submit) setTimeout(() => this.clearInvoice(false), submit && PharmacyPOS.state.autoPrint ? 1200 : 500);
         } catch (error) {
             console.error(error);
             PharmacyPOS.setStatus(__("Save failed"), "error");
         } finally {
+            if (!preparedReceipt) receiptWindow?.close();
             this.saving = false;
             this.toggleButtons(false);
         }
@@ -827,7 +835,7 @@ window.InvoiceManager = {
     },
 
     print() {
-        if (!this.lastInvoice?.name) return;
+        if (!this.lastInvoice?.name || this.lastInvoice.docstatus !== 1) return;
         PrintManager.printInvoice(this.lastInvoice.name, true);
     }
 };

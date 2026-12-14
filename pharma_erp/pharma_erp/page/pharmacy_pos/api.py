@@ -6,7 +6,8 @@ import frappe
 from frappe import _
 from frappe.model import get_permitted_fields
 from frappe.model.naming import make_autoname
-from frappe.utils import cint, flt, getdate, nowdate
+from frappe.utils import cint, flt, fmt_money, getdate, nowdate
+from werkzeug.wrappers import Response
 
 from pharma_erp.pharma_erp.delivery_attempt import mark_add_on_invoice_created
 from pharma_erp.pharma_erp.branch_operational_integration import (
@@ -31,6 +32,9 @@ from pharma_erp.retail_price_lots import (
 # =====================================================
 # Helpers
 # =====================================================
+
+
+from pharma_erp.pharma_erp import pos_shift_posting
 
 
 def _get_settings():
@@ -208,7 +212,6 @@ def get_stock_source_label_data(source_type, source_name):
         fields = ["name", "item", "expiry_date"]
         for fieldname in (
             "custom_printed_retail_price",
-            "posa_batch_price",
             "custom_pharmacy_barcode",
             "custom_pharmacy_qr_value",
         ):
@@ -220,7 +223,6 @@ def get_stock_source_label_data(source_type, source_name):
         item_code = source.item
         price = flt(
             source.get("custom_printed_retail_price")
-            or source.get("posa_batch_price")
             or _item_customer_price(item_code)
         )
         barcode_value = source.get("custom_pharmacy_barcode") or source.name
@@ -749,7 +751,7 @@ def _split_payment_rows_for_customer_credit(payments, amount_due):
     return invoice_rows, advance_rows
 
 
-def _create_customer_advance_payment(customer, company, payment, source_reference="", cost_center=""):
+def _create_customer_advance_payment(customer, company, payment, source_reference="", cost_center="", shift=None):
     payment = frappe._dict(payment or {})
     amount = flt(payment.get("amount"), 6)
     mode = payment.get("mode_of_payment")
@@ -802,6 +804,9 @@ def _create_customer_advance_payment(customer, company, payment, source_referenc
     if card_terminal and _has_field("Payment Entry", "custom_card_pos_terminal"):
         pe.custom_card_pos_terminal = card_terminal.name
 
+    if shift:
+        pos_shift_posting.validate_tender(shift, mode, paid_to)
+        _set_if_field(pe, "custom_pharmacy_shift", shift.name)
     pe.insert(ignore_permissions=True)
     pe.submit()
     return pe.name
@@ -933,7 +938,6 @@ def _batch_price_context(batch_no, item_code, fallback_price=0):
             {
                 "batch_no": "",
                 "printed_retail_price": 0.0,
-                "posa_batch_price": 0.0,
                 "batch_price": 0.0,
                 "customer_price": flt(fallback_price),
                 "price_source": "Item Customer Price",
@@ -945,7 +949,6 @@ def _batch_price_context(batch_no, item_code, fallback_price=0):
     fields = ["name", "item", "expiry_date"]
     for fieldname in (
         "custom_printed_retail_price",
-        "posa_batch_price",
         "custom_price_updated_from_invoice",
     ):
         if _has_field("Batch", fieldname):
@@ -962,8 +965,7 @@ def _batch_price_context(batch_no, item_code, fallback_price=0):
         )
 
     printed_price = flt(batch.get("custom_printed_retail_price") or 0)
-    compatibility_price = flt(batch.get("posa_batch_price") or 0)
-    batch_price = printed_price or compatibility_price
+    batch_price = printed_price
     updated_from_invoice = cint(
         batch.get("custom_price_updated_from_invoice") or 0
     )
@@ -972,8 +974,6 @@ def _batch_price_context(batch_no, item_code, fallback_price=0):
 
     if printed_price > 0:
         price_source = "Printed Batch Price"
-    elif compatibility_price > 0:
-        price_source = "POSA Batch Price"
     else:
         price_source = "Item Customer Price"
 
@@ -982,7 +982,6 @@ def _batch_price_context(batch_no, item_code, fallback_price=0):
             "batch_no": batch_no,
             "expiry_date": batch.get("expiry_date"),
             "printed_retail_price": printed_price,
-            "posa_batch_price": compatibility_price,
             "batch_price": batch_price,
             "customer_price": effective_price,
             "price_source": price_source,
@@ -1030,7 +1029,6 @@ def _get_available_batches(item_code, warehouse):
                     "expiry_date": expiry_date,
                     "qty": qty,
                     "printed_retail_price": price_context.printed_retail_price,
-                    "posa_batch_price": price_context.posa_batch_price,
                     "batch_price": price_context.batch_price,
                     "customer_price": price_context.customer_price,
                     "price_source": price_context.price_source,
@@ -1800,77 +1798,13 @@ def _apply_native_payment_entry_advances(doc, allocations):
 # =====================================================
 
 
-def _open_shift_for_pos(company=None):
-    company = company or _company()
-    state_field = "custom_shift_operational_status"
-    fields = [
-        "name",
-        "status",
-        "end_time",
-        "cashier",
-        "owner",
-        "start_time",
-        "creation",
-    ]
-
-    if frappe.get_meta(
-        "Pharmacy Shift Closing"
-    ).has_field(state_field):
-        fields.append(state_field)
-
-    rows = frappe.get_all(
-        "Pharmacy Shift Closing",
-        filters={
-            "company": company,
-            "docstatus": 0,
-        },
-        fields=fields,
-        order_by="creation desc",
-        limit_page_length=100,
-    )
-
-    active = []
-
-    for row in rows:
-        state = str(
-            row.get(state_field) or ""
-        ).strip()
-
-        if state in ("Under Review", "Closed"):
-            continue
-        if row.status == "Closed" or row.end_time:
-            continue
-
-        active.append(row)
-
-    for row in active:
-        if (
-            row.cashier == frappe.session.user
-            or row.owner == frappe.session.user
-        ):
-            return row
-
-    return active[0] if active else None
-
-
-def _require_open_shift_for_pos(company=None):
-    shift = _open_shift_for_pos(company)
-    if not shift:
-        frappe.throw(
-            _(
-                "لا يمكن تسجيل أو اعتماد فاتورة من Pharmacy POS بدون وردية مفتوحة. افتح وردية من صفحة إدارة الوردية أولًا."
-            ),
-            title=_("لا توجد وردية مفتوحة"),
-        )
-    return shift
-
-
 @frappe.whitelist()
-def get_settings(branch=None):
+def get_settings(branch=None, cash_drawer=None):
+    pos_shift_posting.require_operator()
     settings = _get_settings()
     company = _company()
     canonical = _canonical_pos_context(company=company, branch=branch)
-    open_shift = _open_shift_for_pos(company)
+    shift_context = pos_shift_posting.get_context(company, canonical.branch, canonical.warehouse, cash_drawer)
 
     return {
         "branch": canonical.branch,
@@ -1883,12 +1817,11 @@ def get_settings(branch=None):
         "auto_focus_search": cint(settings.get("auto_focus_search", 1)),
         "default_mode_of_payment": settings.get("default_mode_of_payment") or "Cash",
         "company": company,
-        "has_open_shift": 1 if open_shift else 0,
-        "open_shift": open_shift.name if open_shift else "",
-        "open_shift_cashier": open_shift.cashier if open_shift else "",
+        **shift_context,
         "default_cost_center": _company_cost_center(company),
         "quick_cash_default": cint(settings.get("quick_cash_default", 1)) if settings.get("quick_cash_default") is not None else 1,
         "delivery_fee_item": settings.get("delivery_fee_item") or "",
+        "can_direct_standalone_refund": _user_is_manager(),
         "default_print_format": settings.get("default_print_format") or "",
         "auto_print_after_submit": cint(settings.get("auto_print_after_submit")),
         "default_print_copies": max(1, cint(settings.get("default_print_copies")) or 1),
@@ -2542,32 +2475,77 @@ def get_customer_addresses(customer):
 def get_delivery_zone_details(delivery_zone):
     return _delivery_zone_data(delivery_zone)
 
-@frappe.whitelist()
-def get_customer_history(customer, limit=10):
+# Submitted invoices must resolve to the same company, branch and canonical POS
+# warehouse. Legacy invoices may have no branch or header warehouse.
+_POS_HISTORY_SCOPE = """
+    si.company = %(company)s
+    AND COALESCE(NULLIF(si.custom_pharmacy_branch, ''), %(branch)s) = %(branch)s
+    AND (
+        si.set_warehouse = %(warehouse)s
+        OR (COALESCE(si.set_warehouse, '') = '' AND EXISTS (
+            SELECT 1 FROM `tabSales Invoice Item` i
+            WHERE i.parent = si.name AND i.warehouse = %(warehouse)s
+        ))
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM `tabSales Invoice Item` i
+        WHERE i.parent = si.name AND COALESCE(i.warehouse, '') NOT IN ('', %(warehouse)s)
+    )
+"""
+
+
+def _history_scope(company, branch):
+    pos_shift_posting.require_operator()
+    scope = _canonical_pos_context(company, branch)
+    pos_shift_posting._check_scope(scope.company, scope.branch, scope.warehouse)
+    return scope
+
+
+def _history_invoice(invoice, company, branch, customer=None):
+    scope = _history_scope(company, branch)
+    if customer:
+        pos_shift_posting.validate_customer(customer)
+    rows = frappe.db.sql(
+        f"""
+        SELECT si.customer FROM `tabSales Invoice` si
+        WHERE si.name = %(invoice)s AND si.docstatus = 1
+          AND (%(customer)s IS NULL OR si.customer = %(customer)s)
+          AND {_POS_HISTORY_SCOPE}
+        """,
+        {**scope, "invoice": invoice, "customer": customer},
+        as_dict=True,
+    )
+    if not rows:
+        frappe.throw(_("This submitted invoice is outside your Pharmacy POS scope."), frappe.PermissionError)
+    pos_shift_posting.validate_customer(rows[0].customer, require_enabled=False)
+    return frappe.get_doc("Sales Invoice", invoice)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
+def get_customer_history(customer, limit=10, company=None, branch=None):
     if not customer:
         return []
-
-    fields = ["name", "posting_date", "posting_time", "grand_total", "outstanding_amount", "status", "is_return"]
-    if _has_field("Sales Invoice", "custom_order_type"):
-        fields.append("custom_order_type")
-
-    return frappe.get_all(
-        "Sales Invoice",
-        filters={"customer": customer, "docstatus": 1},
-        fields=fields,
-        order_by="posting_date desc, posting_time desc, creation desc",
-        limit=_safe_limit(limit, 20, 100),
+    scope = _history_scope(company, branch)
+    pos_shift_posting.validate_customer(customer)
+    return frappe.db.sql(
+        f"""
+        SELECT si.name, si.posting_date, si.posting_time, si.grand_total,
+               si.outstanding_amount, si.status, si.is_return, si.custom_order_type
+        FROM `tabSales Invoice` si
+        WHERE si.customer = %(customer)s AND si.docstatus = 1 AND {_POS_HISTORY_SCOPE}
+        ORDER BY si.posting_date DESC, si.posting_time DESC, si.creation DESC, si.name DESC
+        LIMIT %(limit)s
+        """,
+        {**scope, "customer": customer, "limit": _safe_limit(limit, 20, 100)},
+        as_dict=True,
     )
 
 
-@frappe.whitelist()
-def get_invoice_history_details(invoice):
-    if not invoice:
-        return None
-    doc = frappe.get_doc("Sales Invoice", invoice)
-    doc.check_permission("read")
-    if doc.docstatus != 1:
-        frappe.throw(_("Select a submitted Sales Invoice."))
+@frappe.whitelist(methods=["GET", "POST"])
+def get_invoice_history_details(invoice, customer, company=None, branch=None):
+    if not customer:
+        frappe.throw(_("Select a customer first."))
+    doc = _history_invoice(invoice, company, branch, customer)
 
     rows = []
     delivery_fee_item = _get_settings().get("delivery_fee_item") or ""
@@ -2637,13 +2615,49 @@ def get_invoice_history_details(invoice):
     }
 
 
+@frappe.whitelist(methods=["GET"])
+def get_pos_receipt(invoice, company=None, branch=None, trigger_print=0):
+    doc = _history_invoice(invoice, company, branch)
+    settings = _get_settings()
+    html = frappe.render_template(
+        "pharma_erp/templates/includes/pharmacy_pos_receipt.html",
+        {
+            "receipt": {
+                "name": doc.name, "company": doc.company, "customer": doc.customer_name,
+                "date": doc.posting_date, "currency": doc.currency, "is_return": cint(doc.is_return),
+                "against": doc.return_against, "total": fmt_money(doc.grand_total, currency=doc.currency), "subtotal": fmt_money(doc.net_total, currency=doc.currency),
+                "taxes": fmt_money(doc.total_taxes_and_charges, currency=doc.currency),
+                "items": [
+                    {"name": row.item_name, "qty": row.qty, "uom": row.uom,
+                     "amount": fmt_money(row.amount, currency=doc.currency)}
+                    for row in doc.items
+                ],
+                "payments": [
+                    {"mode": row.mode_of_payment, "amount": fmt_money(row.amount, currency=doc.currency)} for row in doc.payments
+                ],
+            },
+            "narrow": str(settings.get("receipt_paper_width") or "").startswith("58"),
+            "trigger_print": cint(trigger_print) == 1,
+        },
+    )
+    return Response(html, mimetype="text/html", headers={"Cache-Control": "private, no-store"})
+
+
+@frappe.whitelist(methods=["GET"])
+def get_pos_submission_result(operation_id):
+    return pos_shift_posting.get_committed_sale(operation_id)
+
+
 @frappe.whitelist()
-def get_customer_purchased_items(customer, days=0, limit=200):
+def get_customer_purchased_items(customer, days=0, limit=200, company=None, branch=None):
     if not customer:
         return []
+    scope = _history_scope(company, branch)
+    pos_shift_posting.validate_customer(customer)
     days = cint(days)
     date_condition = ""
     values = {
+        **scope,
         "customer": customer,
         "limit": _safe_limit(limit, 100, 500),
         "delivery_fee_item": _get_settings().get("delivery_fee_item") or "",
@@ -2681,6 +2695,7 @@ def get_customer_purchased_items(customer, days=0, limit=200):
         LEFT JOIN `tabItem` i ON i.name = sii.item_code
         WHERE si.docstatus = 1
           AND si.customer = %(customer)s
+          AND {_POS_HISTORY_SCOPE}
           AND (%(delivery_fee_item)s = '' OR sii.item_code != %(delivery_fee_item)s)
           {date_condition}
         GROUP BY sii.item_code
@@ -2698,22 +2713,30 @@ def get_customer_purchased_items(customer, days=0, limit=200):
 def get_item_movement(item_code, warehouse="", limit=20, offset=0, pos_branch=None):
     if not item_code:
         return None
+    scope = _history_scope(None, pos_branch)
+    if warehouse and warehouse != scope.warehouse:
+        frappe.throw(_("Select the authorized POS warehouse."), frappe.PermissionError)
+    warehouse = scope.warehouse
+    can_read_cost = (
+        frappe.has_permission("Purchase Receipt", "read")
+        and frappe.has_permission("Stock Ledger Entry", "read")
+    )
+    valuation_fields = ", valuation_rate, stock_value_difference" if can_read_cost else ""
     limit = _safe_limit(limit, 20, 100)
     offset = max(0, cint(offset))
     availability = None
-    if pos_branch and not offset:
+    if not offset and all(frappe.has_permission(doctype, "read") for doctype in ("Item", "Warehouse")):
         from pharma_erp.pharma_erp.unified_stock_availability import get_unified_stock_availability
 
-        context = _canonical_pos_context(branch=pos_branch, submitted_warehouse=warehouse)
         availability = get_unified_stock_availability(
-            item_code=item_code, branch=context.branch, operational_role="POS",
-            warehouse=context.warehouse, include_open_orders=True,
+            item_code=item_code, branch=scope.branch, operational_role="POS",
+            warehouse=scope.warehouse, include_open_orders=True,
         )["quantities"]
     item = _item_context(item_code, warehouse or None)
 
     warehouses = frappe.get_all(
         "Bin",
-        filters={"item_code": item_code, "actual_qty": ("!=", 0)},
+        filters={"item_code": item_code, "warehouse": warehouse, "actual_qty": ("!=", 0)},
         fields=["warehouse", "actual_qty", "reserved_qty", "projected_qty"],
         order_by="actual_qty desc",
         limit=200,
@@ -2721,11 +2744,10 @@ def get_item_movement(item_code, warehouse="", limit=20, offset=0, pos_branch=No
     batches = _get_available_batches(item_code, warehouse) if warehouse else []
 
     movements = frappe.db.sql(
-        """
+        f"""
         SELECT
             name, posting_date, posting_time, voucher_type, voucher_no,
-            warehouse, batch_no, actual_qty, qty_after_transaction,
-            valuation_rate, stock_value_difference
+            warehouse, batch_no, actual_qty, qty_after_transaction{valuation_fields}
         FROM `tabStock Ledger Entry`
         WHERE item_code = %(item_code)s
           AND is_cancelled = 0
@@ -2737,6 +2759,7 @@ def get_item_movement(item_code, warehouse="", limit=20, offset=0, pos_branch=No
         as_dict=True,
     )
 
+    customer_scope = pos_shift_posting.allowed_customers()
     for row in movements:
         row.party_type = ""
         row.party = ""
@@ -2744,11 +2767,11 @@ def get_item_movement(item_code, warehouse="", limit=20, offset=0, pos_branch=No
         row.description = row.voucher_type
         if row.voucher_type in ("Sales Invoice", "Delivery Note"):
             party = frappe.db.get_value(row.voucher_type, row.voucher_no, ["customer", "customer_name"], as_dict=True)
-            if party:
+            if party and (not customer_scope or party.get("customer") in customer_scope):
                 row.party_type = "Customer"
                 row.party = party.get("customer")
                 row.party_name = party.get("customer_name") or party.get("customer")
-        elif row.voucher_type in ("Purchase Receipt", "Purchase Invoice"):
+        elif can_read_cost and row.voucher_type in ("Purchase Receipt", "Purchase Invoice"):
             party = frappe.db.get_value(row.voucher_type, row.voucher_no, ["supplier", "supplier_name"], as_dict=True)
             if party:
                 row.party_type = "Supplier"
@@ -2768,7 +2791,7 @@ def get_item_movement(item_code, warehouse="", limit=20, offset=0, pos_branch=No
         LIMIT 1
         """,
         item_code,
-    )
+    ) if can_read_cost else []
     last_sales_rate = frappe.db.sql(
         """
         SELECT sii.rate
@@ -2789,7 +2812,7 @@ def get_item_movement(item_code, warehouse="", limit=20, offset=0, pos_branch=No
         "movements": movements,
         "offset": offset,
         "has_more": 1 if len(movements) == limit else 0,
-        "last_purchase_rate": flt(last_purchase_rate[0][0]) if last_purchase_rate else 0,
+        "last_purchase_rate": flt(last_purchase_rate[0][0]) if last_purchase_rate else None,
         "last_sales_rate": flt(last_sales_rate[0][0]) if last_sales_rate else 0,
         "alternatives": _get_item_alternatives(item_code, warehouse, 20),
     }
@@ -2822,8 +2845,18 @@ def get_payment_modes(company=None):
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_customer_balance(data):
+    pos_shift_posting.require_operator()
+    data = frappe._dict(frappe.parse_json(data))
+    scope = _canonical_pos_context(_company(data.get("company")), data.get("branch"), data.get("warehouse"))
+    return pos_shift_posting.run_posting(
+        "balance", data, scope, lambda shift: _create_customer_balance(data, shift),
+        reference_doctype="Payment Entry",
+    )
+
+
+def _create_customer_balance(data, shift):
     """Create an unallocated customer advance without creating an invoice."""
     if isinstance(data, str):
         data = json.loads(data)
@@ -2834,8 +2867,7 @@ def create_customer_balance(data):
     amount = flt(data.get("amount"), 6)
     mode = data.get("mode_of_payment") or ""
 
-    if not customer or not frappe.db.exists("Customer", customer):
-        frappe.throw(_("Select a valid customer."))
+    pos_shift_posting.validate_customer(customer)
     if _is_default_pos_customer(customer):
         frappe.throw(
             _("Balance cannot be stored against the anonymous Cash Customer.")
@@ -2871,6 +2903,7 @@ def create_customer_balance(data):
         payment,
         source_reference="",
         cost_center=_company_cost_center(company),
+        shift=shift,
     )
 
     return {
@@ -3255,7 +3288,9 @@ def _prepare_invoice_context(data):
         )
         branch = canonical.branch
         warehouse = canonical.warehouse
-        price_list = data.get("price_list") or settings.get("default_price_list") or ""
+        price_list = settings.get("default_price_list") or ""
+        if data.get("price_list") and data.price_list != price_list:
+            frappe.throw(_("The POS price list does not match Pharmacy POS Settings."))
         customer = data.get("customer") or settings.get("default_customer") or ""
         customer_address = data.get("customer_address") or ""
 
@@ -3425,8 +3460,6 @@ def _append_invoice_items(doc, data, context):
         item_customer_price = flt(
             (locked_pricing or {}).get("price_list_rate")
             or item.get("custom_customer_price")
-            or item_data.get("price_list_rate")
-            or item_data.get("rate")
         )
 
         submitted_discount = item_data.get("discount_percentage")
@@ -3544,6 +3577,8 @@ def _append_invoice_items(doc, data, context):
                 allocation.get("customer_price")
                 or item_customer_price
             )
+            if customer_price <= 0:
+                frappe.throw(_("Configure a positive retail price for {0}.").format(item_code))
             rate = flt(
                 customer_price * (1 - discount_percentage / 100),
                 6,
@@ -3687,15 +3722,9 @@ def _append_payments(doc, payments, company):
 
 
 # Step2B: original save path internalized; wrapper below is whitelisted.
-def _save_invoice_without_location_control(data):
-    if isinstance(data, str):
-        data = json.loads(data)
-
-    data = frappe._dict(data or {})
-    active_shift = _require_open_shift_for_pos(
-        data.get("company") or _company()
-    )
-    context = _prepare_invoice_context(data)
+def _save_invoice_without_location_control(data, context, active_shift):
+    if not cint(data.get("update_stock", 1)):
+        frappe.throw(_("Pharmacy POS sales require stock posting."))
     submitted_payments = data.get("payments") or []
     selected_allocations = [frappe._dict(row) for row in (data.get("advance_allocations") or [])]
     payment_entry_allocations = [
@@ -3714,11 +3743,15 @@ def _save_invoice_without_location_control(data):
     is_monthly_claim = context.billing_type == "Monthly Claim"
 
     if draft_name:
-        doc = frappe.get_doc("Sales Invoice", draft_name)
-        if doc.docstatus != 0:
-            frappe.throw(_("Only a draft invoice can be updated."))
-        if not doc.has_permission("write"):
-            frappe.throw(_("You do not have permission to update this draft."))
+        doc = frappe.get_doc("Sales Invoice", draft_name, for_update=True)
+        if doc.docstatus != 0 or doc.is_return:
+            frappe.throw(_("Only a POS sales draft can be updated."))
+        if (doc.owner != frappe.session.user or doc.company != context.company
+                or doc.get("custom_pharmacy_branch") != context.branch
+                or doc.get("custom_pharmacy_shift") != active_shift.name
+                or doc.set_warehouse != context.warehouse
+                or not (doc.remarks or "").startswith(("Pharmacy POS", "[PHARMACY_POS_HOLD]"))):
+            frappe.throw(_("You cannot update this POS draft."), frappe.PermissionError)
         if context.is_add_on:
             existing_parent = doc.get(ADD_ON_PARENT_FIELD) or ""
             if existing_parent and existing_parent != context.parent_invoice.name:
@@ -3867,6 +3900,8 @@ def _save_invoice_without_location_control(data):
     created_advance_entries = []
     customer_credit_added = flt(sum(flt(row.get("amount")) for row in advance_payment_rows), 6)
 
+    pos_shift_posting.bind_invoice(doc, active_shift)
+    doc.flags.ignore_permissions = True
     try:
         if doc.is_new():
             doc.insert()
@@ -3881,7 +3916,8 @@ def _save_invoice_without_location_control(data):
             doc.save()
 
         if cint(data.get("submit")):
-            doc.submit()
+            with pos_shift_posting.submit_invoice_children(doc):
+                doc.submit()
             if credit_note_allocations:
                 _reconcile_selected_allocations(doc.name, credit_note_allocations)
 
@@ -3892,6 +3928,7 @@ def _save_invoice_without_location_control(data):
                     advance_payment,
                     doc.name,
                     context.cost_center,
+                    shift=active_shift,
                 )
                 if payment_entry:
                     created_advance_entries.append(payment_entry)
@@ -3911,6 +3948,8 @@ def _save_invoice_without_location_control(data):
     except Exception:
         frappe.db.rollback()
         raise
+    finally:
+        doc.flags.ignore_permissions = False
 
     return {
         "success": True,
@@ -3937,11 +3976,16 @@ def _save_invoice_without_location_control(data):
 
 
 @frappe.whitelist()
-def search_sales_invoices(txt="", customer="", limit=20):
+def search_sales_invoices(txt="", customer="", limit=20, company=None, branch=None):
+    scope = _history_scope(company, branch)
+    if customer:
+        pos_shift_posting.validate_customer(customer)
+    allowed_customers = pos_shift_posting.allowed_customers()
+    customer_scope = "AND si.customer IN %(allowed_customers)s" if allowed_customers else ""
     raw, like_txt, compact_txt = _search_pattern(txt)
     customer = customer or ""
     return frappe.db.sql(
-        """
+        f"""
         SELECT
             si.name,
             si.posting_date,
@@ -3953,6 +3997,8 @@ def search_sales_invoices(txt="", customer="", limit=20):
         LEFT JOIN `tabCustomer` c ON c.name = si.customer
         WHERE si.docstatus = 1
           AND IFNULL(si.is_return, 0) = 0
+          AND {_POS_HISTORY_SCOPE}
+          {customer_scope}
           AND (%(customer)s = '' OR si.customer = %(customer)s)
           AND (
               %(raw)s = ''
@@ -3971,6 +4017,8 @@ def search_sales_invoices(txt="", customer="", limit=20):
         LIMIT %(limit)s
         """,
         {
+            **scope,
+            "allowed_customers": tuple(allowed_customers),
             "raw": raw,
             "like_txt": like_txt,
             "compact_like": f"%{compact_txt}%",
@@ -4291,10 +4339,16 @@ def _validate_cod_return_quantities(source, credit_note):
         frappe.throw(_("The selected quantity was already returned. Reload the return."))
 
 
-def _save_pos_credit_note(credit_note, *, application_source, parent):
-    credit_note.insert()
-    _validate_cod_receivables_amount(application_source, parent, credit_note)
-    credit_note.submit()
+def _save_pos_credit_note(credit_note, *, application_source, parent, shift):
+    pos_shift_posting.bind_invoice(credit_note, shift)
+    credit_note.flags.ignore_permissions = True
+    try:
+        credit_note.insert()
+        _validate_cod_receivables_amount(application_source, parent, credit_note)
+        with pos_shift_posting.submit_invoice_children(credit_note):
+            credit_note.submit()
+    finally:
+        credit_note.flags.ignore_permissions = False
 
 
 def _cod_return_ledger_application(source, credit_note):
@@ -4501,9 +4555,8 @@ def _sync_delivery_return_workflow(source, return_doc, request_name=None):
     )
 
 
-def _create_partial_delivery_group_returns(data, selections, request_name):
+def _create_partial_delivery_group_returns(data, selections, request_name, shift):
     """Create one Credit Note per source invoice for a grouped delivery return."""
-    from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
     from pharma_erp.pharma_erp.delivery_partial_return import (
         REQUEST_DOCTYPE,
         RETURN_TYPE_PARTIAL,
@@ -4586,7 +4639,7 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
             if source_doc.company != parent.company or source_doc.customer != parent.customer:
                 frappe.throw(_("فاتورة الإضافة لا تتبع نفس الشركة والعميل للأوردر الأصلي."))
 
-            return_doc = make_sales_return(source_invoice_name)
+            return_doc = pos_shift_posting.map_linked_return(source_invoice_name, shift)
             kept_rows = []
             for row in return_doc.items:
                 selected = group_selection.get(row.sales_invoice_item)
@@ -4617,7 +4670,7 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
             _validate_cod_receivables_amount(source_doc, parent, return_doc, calculate=True)
             applications.append((source_doc, return_doc))
         for source_doc, return_doc in applications:
-            _save_pos_credit_note(return_doc, application_source=source_doc, parent=parent)
+            _save_pos_credit_note(return_doc, application_source=source_doc, parent=parent, shift=shift)
             created_docs.append(return_doc)
             workflow_result = _sync_delivery_return_workflow(source_doc, return_doc, request_name=request.name)
     except Exception:
@@ -4642,7 +4695,7 @@ def _create_partial_delivery_group_returns(data, selections, request_name):
     }
 
 
-def _create_full_delivery_group_returns(data, selections):
+def _create_full_delivery_group_returns(data, selections, shift):
     """Create submitted Credit Notes for a full delivery order group.
 
     ERPNext requires every Credit Note to point to exactly one ``return_against``
@@ -4650,7 +4703,6 @@ def _create_full_delivery_group_returns(data, selections):
     original invoice plus one or more Add-on invoices.  This function validates
     one combined selection and splits it into one Credit Note per source invoice.
     """
-    from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 
     _require_delivery_application(data)
     source_name = str(data.get("invoice") or "").strip()
@@ -4712,7 +4764,7 @@ def _create_full_delivery_group_returns(data, selections):
     try:
         for source_doc in group_docs:
             group_selection = grouped.get(source_doc.name, {})
-            return_doc = make_sales_return(source_doc.name)
+            return_doc = pos_shift_posting.map_linked_return(source_doc.name, shift)
             has_returnable_items = any(abs(flt(row.qty, 6)) > 0 for row in return_doc.items)
             if has_returnable_items and not _is_unpaid_cod_source(source_doc, parent):
                 frappe.throw(_("A source invoice in this delivery return is paid or has an unresolved receivable. Ask Finance to review the group."))
@@ -4776,7 +4828,7 @@ def _create_full_delivery_group_returns(data, selections):
             applications.append((source_doc, return_doc))
 
         for source_doc, return_doc in applications:
-            _save_pos_credit_note(return_doc, application_source=source_doc, parent=parent)
+            _save_pos_credit_note(return_doc, application_source=source_doc, parent=parent, shift=shift)
             created_docs.append(return_doc)
 
         if not created_docs:
@@ -4808,12 +4860,27 @@ def _create_full_delivery_group_returns(data, selections):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_sales_return(data):
-    if isinstance(data, str):
-        data = json.loads(data)
-    data = frappe._dict(data or {})
+    pos_shift_posting.require_operator()
+    data = frappe._dict(frappe.parse_json(data))
+    if data.get("mode") == "without_invoice":
+        scope = _canonical_customer_return_context(_company(data.get("company")), data.get("branch"), data.get("warehouse"))
+    else:
+        if not data.get("invoice"):
+            frappe.throw(_("Select the original invoice."))
+        original = frappe.get_doc("Sales Invoice", data.invoice)
+        warehouse = original.set_warehouse or next((row.warehouse for row in original.items if row.warehouse), "")
+        branch = original.get("custom_pharmacy_branch") or branch_from_canonical_warehouse(
+            warehouse=warehouse, company=original.company,
+        )
+        scope = _canonical_pos_context(original.company, branch, warehouse)
+    return pos_shift_posting.run_posting(
+        "return", data, scope, lambda shift: _create_sales_return(data, shift),
+    )
 
+
+def _create_sales_return(data, shift):
     mode = data.get("mode") or "against_invoice"
     apply_to_original = bool(cint(data.get("apply_to_original_invoice")))
     if apply_to_original and (
@@ -4829,7 +4896,7 @@ def create_sales_return(data):
 
     delivery_return_request = str(data.get("delivery_return_request") or "").strip()
     if mode == "against_invoice" and delivery_return_request:
-        return _create_partial_delivery_group_returns(data, selections, delivery_return_request)
+        return _create_partial_delivery_group_returns(data, selections, delivery_return_request, shift)
 
     if mode == "against_invoice" and not delivery_return_request:
         selected_name = str(data.get("invoice") or "").strip()
@@ -4838,7 +4905,7 @@ def create_sales_return(data):
             group_parent, group_docs = _get_submitted_delivery_group_docs(selected_doc)
             if len(group_docs) > 1 and _is_pending_delivery_return(group_parent):
                 data.invoice = group_parent.name
-                return _create_full_delivery_group_returns(data, selections)
+                return _create_full_delivery_group_returns(data, selections, shift)
 
     source_doc = None
     delivery_return_context = False
@@ -4862,9 +4929,8 @@ def create_sales_return(data):
                 frappe.throw(_("طلب المرتجع الجزئي لا يخص الفاتورة المحددة."))
             partial_return_context = True
             delivery_return_context = False
-        from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
 
-        return_doc = make_sales_return(source_name)
+        return_doc = pos_shift_posting.map_linked_return(source_name, shift)
         source_branch = (
             source_doc.get("custom_pharmacy_branch")
             if _has_field("Sales Invoice", "custom_pharmacy_branch")
@@ -5115,6 +5181,8 @@ def create_sales_return(data):
     else:
         return_doc.is_pos = 0
 
+    pos_shift_posting.bind_invoice(return_doc, shift)
+    return_doc.flags.ignore_permissions = True
     try:
         if apply_to_original:
             _validate_cod_receivables_amount(source_doc, source_doc, return_doc, calculate=True)
@@ -5139,7 +5207,8 @@ def create_sales_return(data):
                     )
 
         if cint(data.get("submit", 1)):
-            return_doc.submit()
+            with pos_shift_posting.submit_invoice_children(return_doc):
+                return_doc.submit()
 
         workflow_result = frappe._dict({"linked": False, "complete": False})
         if source_doc:
@@ -5151,6 +5220,8 @@ def create_sales_return(data):
     except Exception:
         frappe.db.rollback()
         raise
+    finally:
+        return_doc.flags.ignore_permissions = False
 
     return {
         "success": True,
@@ -5169,9 +5240,17 @@ def create_sales_return(data):
     }
 
 # BEGIN STEP2B POS LOCATION CONTROL R1
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def save_invoice(data):
-    # Controlled wrapper around the existing Pharmacy POS save path.
+    pos_shift_posting.require_operator()
+    data = frappe._dict(frappe.parse_json(data))
+    context = _prepare_invoice_context(data)
+    return pos_shift_posting.run_posting(
+        "sale", data, context, lambda shift: _save_invoice_with_location_control(data, context, shift),
+    )
+
+
+def _save_invoice_with_location_control(data, context, shift):
     from pharma_erp.pharma_erp.pos_location_control import (
         _payload as _location_payload,
         apply_submitted_pos_invoice,
@@ -5185,7 +5264,7 @@ def save_invoice(data):
     if enabled and cint(location_payload.get("submit")):
         assert_payload_ready_for_submit(location_payload)
 
-    result = _save_invoice_without_location_control(data)
+    result = _save_invoice_without_location_control(data, context, shift)
 
     result_name = (result or {}).get("name") if hasattr(result, "get") else None
     if enabled and result_name:

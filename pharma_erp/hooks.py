@@ -748,14 +748,20 @@ for _os_dt, _os_events in _online_stock_events.items():
 _delivery_custody = "pharma_erp.pharma_erp.delivery_custody."
 override_doctype_class = {
     "Sales Invoice": "pharma_erp.pharma_erp.delivery_custody_access.CustodySalesInvoice",
+    "Integration Request": "pharma_erp.pharma_erp.pos_integration_request.POSIntegrationRequest",
+    "Serial and Batch Bundle": "pharma_erp.pharma_erp.pos_stock_bundle_access.POSSerialAndBatchBundle",
     "Delivery Trip": "pharma_erp.pharma_erp.delivery_custody_access.CustodyDeliveryTrip",
     "File": "pharma_erp.pharma_erp.delivery_custody_access.CustodyFile",
 }
 auth_hooks = [
     "pharma_erp.pharma_erp.delivery_custody_access.authorize_driver_request",
     "pharma_erp.pharma_erp.stock_operator_access.authorize_operator_request",
+    "pharma_erp.pharma_erp.pos_shift_posting.authorize_request",
 ]
-extend_bootinfo = ["pharma_erp.pharma_erp.stock_operator_access.configure_operator_desk"]
+extend_bootinfo = [
+    "pharma_erp.pharma_erp.stock_operator_access.configure_operator_desk",
+    "pharma_erp.pharma_erp.pos_shift_posting.configure_desk",
+]
 for _custody_event, _custody_handler in {
     "before_validate": "guard_invoice_membership",
     "before_update_after_submit": "guard_invoice_membership",
@@ -764,3 +770,11 @@ for _custody_event, _custody_handler in {
     "before_cancel": "before_invoice_cancel",
 }.items():
     _step2b_merge_hook(doc_events["Sales Invoice"], _custody_event, _delivery_custody + _custody_handler)
+
+# Keep the accepted native Credit Note default independent of POSAwesome.
+fixtures = [
+    {
+        "dt": "Property Setter",
+        "filters": [["name", "=", "Sales Invoice-update_outstanding_for_self-default"]],
+    }
+]

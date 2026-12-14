@@ -170,6 +170,24 @@ window.PaymentManager = {
 
         mount.appendChild(gate);
 
+        const drawers = PharmacyPOS.state.settings?.drawer_choices || [];
+        if (drawers.length) {
+            const label = document.createElement("label");
+            const select = document.createElement("select");
+            select.className = "form-control";
+            label.textContent = __("Select an authorized Cash Drawer");
+            select.add(new Option(__("Choose Cash Drawer"), ""));
+            drawers.forEach(row => select.add(new Option(row.drawer, row.drawer)));
+            label.appendChild(select);
+            gate.querySelector(".pharmacy-pos-shift-gate-actions").before(label);
+            select.addEventListener("change", () => {
+                if (select.value) {
+                    sessionStorage.setItem("pharmacy-pos-cash-drawer", select.value);
+                    window.location.reload();
+                }
+            });
+        }
+
         gate
             .querySelector('[data-action="open-shift-page"]')
             ?.addEventListener("click", () => {

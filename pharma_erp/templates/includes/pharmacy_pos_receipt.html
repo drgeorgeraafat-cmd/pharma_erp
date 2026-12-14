@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ receipt.name | e }}</title>
+    <style>
+        body { font: 13px system-ui, sans-serif; margin: 1em auto; padding: 0 .5em; max-width: {{ '58mm' if narrow else '80mm' }}; }
+        h1 { font-size: 1.25em; }
+        h1, p { margin: .45em 0; overflow-wrap: anywhere; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { padding: .35em 0; text-align: end; border-bottom: 1px solid #ccc; }
+        th:first-child, td:first-child { text-align: start; }
+        dl { display: grid; grid-template-columns: 1fr auto; gap: .25em; }
+        dd { margin: 0; text-align: end; }
+        @media print { button { display: none; } body { margin: 0; padding: 0; } }
+    </style>
+</head>
+<body{% if trigger_print %} onload="window.print()"{% endif %}>
+    <h1>{{ receipt.company | e }} · {{ _("Credit Note") if receipt.is_return else _("Sales Receipt") }}</h1>
+    <p><strong>{{ receipt.name | e }}</strong> · {{ receipt.date | e }}</p>
+    <p>{{ receipt.customer | e }}</p>
+    {% if receipt.against %}<p>{{ _("Original invoice") }} {{ receipt.against | e }}</p>{% endif %}
+    <table>
+        <thead><tr><th>{{ _("Item") }}</th><th>{{ _("Quantity") }}</th><th>{{ _("Amount") }}</th></tr></thead>
+        <tbody>
+        {% for item in receipt["items"] %}
+            <tr><td>{{ item.name | e }}</td><td>{{ item.qty | e }} {{ item.uom | e }}</td><td>{{ item.amount | e }}</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    <dl>
+        <dt>{{ _("Net subtotal") }}</dt><dd>{{ receipt.subtotal | e }}</dd>
+        <dt>{{ _("Taxes and charges") }}</dt><dd>{{ receipt.taxes | e }}</dd>
+        <dt><strong>{{ _("Total") }}</strong></dt><dd><strong>{{ receipt.total | e }}</strong></dd>
+        {% for payment in receipt.payments %}
+            <dt>{{ payment.mode | e }}</dt><dd>{{ payment.amount | e }}</dd>
+        {% endfor %}
+    </dl>
+    <button type="button" onclick="window.print()">{{ _("Print") }}</button>
+</body>
+</html>

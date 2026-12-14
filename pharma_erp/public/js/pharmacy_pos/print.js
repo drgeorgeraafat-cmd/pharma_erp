@@ -4,7 +4,7 @@ window.PrintManager = {
         const settings = PharmacyPOS.state.settings || {};
         const info = document.getElementById("pos-print-info");
         if (info) {
-            const format = settings.default_print_format || "Standard";
+            const format = __("POS Receipt");
             const width = settings.receipt_paper_width || "80 mm";
             info.textContent = `${format} • ${width}`;
         }
@@ -15,19 +15,28 @@ window.PrintManager = {
     },
 
     printUrl(invoice, triggerPrint = true) {
-        const settings = PharmacyPOS.state.settings || {};
         const params = new URLSearchParams({
-            doctype: "Sales Invoice",
-            name: invoice,
-            trigger_print: triggerPrint ? "1" : "0"
+            ...PharmacyAPI.posScope(),
+            invoice,
+            trigger_print: triggerPrint ? "1" : "0",
         });
-        if (settings.default_print_format) params.set("format", settings.default_print_format);
-        return `/printview?${params.toString()}`;
+        return `/api/method/pharma_erp.pharma_erp.page.pharmacy_pos.api.get_pos_receipt?${params}`;
     },
 
-    printInvoice(invoice, triggerPrint = true) {
+    printInvoice(invoice, triggerPrint = true, preparedWindow = null) {
         if (!invoice) return;
-        window.open(this.printUrl(invoice, triggerPrint), "_blank");
+        const url = this.printUrl(invoice, triggerPrint);
+        if (preparedWindow && !preparedWindow.closed) {
+            preparedWindow.location.replace(url);
+            return;
+        }
+        const receipt = window.open(url, "_blank");
+        if (receipt) {
+            receipt.opener = null;
+        } else {
+            const link = frappe.utils.escape_html(this.printUrl(invoice, false));
+            frappe.msgprint({title: __("Receipt ready"), message: `<a href="${link}" target="_blank" rel="noopener">${__("Open receipt")}</a>`});
+        }
     },
 
     async openReprint() {
@@ -54,7 +63,7 @@ window.PrintManager = {
             <div class="reprint-shell">
                 <div class="reprint-toolbar">
                     <input id="reprint-search" class="form-control" placeholder="Invoice, customer, mobile, date or amount">
-                    <span>Format: <strong>${frappe.utils.escape_html(PharmacyPOS.state.settings.default_print_format || "Standard")}</strong></span>
+                    <span>Format: <strong>${__("POS Receipt")}</strong></span>
                     <span>Copies: <strong>${cint(PharmacyPOS.state.settings.default_print_copies || 1)}</strong></span>
                 </div>
                 <div id="reprint-results"><div class="loading-state">Loading invoices...</div></div>
@@ -74,7 +83,13 @@ window.PrintManager = {
         const root = dialog.get_field("reprint_html").$wrapper[0];
         const holder = root.querySelector("#reprint-results");
         holder.innerHTML = '<div class="loading-state">Loading invoices...</div>';
-        const rows = await PharmacyAPI.searchSalesInvoices(text || "", "", 50) || [];
+        let rows;
+        try {
+            rows = await PharmacyAPI.searchSalesInvoices(text || "", "", 50) || [];
+        } catch {
+            holder.textContent = __("Invoices could not be loaded. Search again to retry.");
+            return;
+        }
         if (!rows.length) {
             holder.innerHTML = '<div class="empty-state">No invoices found.</div>';
             return;

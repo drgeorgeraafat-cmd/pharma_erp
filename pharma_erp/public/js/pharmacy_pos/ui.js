@@ -30,12 +30,36 @@ window.PharmacyPOS = {
         fullscreen: false
     },
 
+    async recoverLastSale() {
+        try {
+            const result = await PharmacyAPI.recoverSale();
+            if (!result) return;
+            if (result.unconfirmed) {
+                frappe.msgprint(__("A previous sale has no confirmed result yet. Review Customer History before retrying the original sale."));
+                return;
+            }
+            if (result.docstatus === 1) {
+                const receipt = frappe.utils.escape_html(PrintManager.printUrl(result.name, false));
+                frappe.msgprint({
+                    title: __("Previous sale confirmed"),
+                    message: `<a href="${receipt}" target="_blank" rel="noopener">${frappe.utils.escape_html(result.name)}</a>`,
+                });
+            } else {
+                frappe.msgprint(__("Previous draft recovered: {0}", [result.name]));
+            }
+        } catch {
+            frappe.show_alert({message: __("The previous sale could not be checked. Reload or review Customer History before retrying."), indicator: "orange"});
+        }
+    },
+
     async init(container) {
         this.container = container;
-        this.render();
-
         try {
+            if (frappe.boot.pharmacy_pos_authorized !== true) {
+                frappe.throw(__("You are not authorized to operate Pharmacy POS."));
+            }
             this.state.settings = await PharmacyAPI.getSettings();
+            this.render();
             window.POS_SETTINGS = this.state.settings;
             this.state.quickCash = cint(this.state.settings.quick_cash_default ?? 1) === 1;
             this.state.autoPrint = cint(this.state.settings.auto_print_after_submit || 0) === 1;
@@ -51,6 +75,7 @@ window.PharmacyPOS = {
             ItemHoverManager.init();
             HoldManager.init();
             PrintManager.init();
+            this.recoverLastSale();
             ScreenManager.init();
             ShortcutManager.init();
             SearchManager.init();

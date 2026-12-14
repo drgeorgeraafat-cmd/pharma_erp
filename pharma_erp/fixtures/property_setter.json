@@ -1,0 +1,13 @@
+[
+  {
+    "doctype": "Property Setter",
+    "name": "Sales Invoice-update_outstanding_for_self-default",
+    "doc_type": "Sales Invoice",
+    "field_name": "update_outstanding_for_self",
+    "doctype_or_field": "DocField",
+    "property": "default",
+    "property_type": "Check",
+    "value": "0",
+    "module": "Pharma Erp"
+  }
+]

@@ -37,6 +37,9 @@ FILE_DISCOVERY = {
 
 class CustodySalesInvoice(SalesInvoice):
     def has_permission(self, permtype="read", *, debug=False, user=None):
+        from pharma_erp.pharma_erp.pos_shift_posting import mapping_can_read
+        if mapping_can_read(self, permtype, user):
+            return True
         if not self.flags.ignore_permissions and driver_only(user):
             if permtype != "read" or not invoice_in_open_custody(self, employee_for_user(user)):
                 return False

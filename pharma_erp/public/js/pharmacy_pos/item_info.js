@@ -44,7 +44,7 @@ window.ItemInfoManager = {
                 <div><span>Current Stock</span><strong>${displayQty(quantities?.physical_qty ?? item.actual_qty)}</strong></div>
                 <div><span>Committed</span><strong>${displayQty(quantities?.committed_qty)}</strong></div>
                 <div><span>Available</span><strong>${displayQty(quantities?.available_to_promise)}</strong></div>
-                <div><span>Last Purchase Rate</span><strong>${format_currency(data.last_purchase_rate || 0)}</strong></div>
+                ${data.last_purchase_rate == null ? "" : `<div><span>Last Purchase Rate</span><strong>${format_currency(data.last_purchase_rate)}</strong></div>`}
                 <div><span>Last Sales Rate</span><strong>${format_currency(data.last_sales_rate || 0)}</strong></div>
             </div>
             <div class="drawer-tabs">

@@ -899,7 +899,7 @@ def get_batch_system_snapshot(item_code: str, warehouse: str) -> list[dict[str, 
     the valuation source.
 
     R1.13: retail-price metadata follows the same effective-price contract used by
-    Pharmacy POS and Inventory Count: Batch printed/POSA price first, then Item
+    Pharmacy POS and Inventory Count: Batch printed price first, then Item
     Customer Price fallback when the Batch itself has no retail price.
     """
     from pharma_erp.pharma_erp.page.pharmacy_pos.api import (
@@ -908,11 +908,7 @@ def get_batch_system_snapshot(item_code: str, warehouse: str) -> list[dict[str, 
     )
 
     fallback_price = flt(_item_customer_price(item_code), 6)
-    meta = frappe.get_meta("Batch")
     fields = ["name", "expiry_date", "disabled"]
-    for fieldname in ("custom_printed_retail_price", "posa_batch_price"):
-        if meta.has_field(fieldname):
-            fields.append(fieldname)
     rows = frappe.get_all(
         "Batch",
         filters={"item": item_code},
@@ -1480,12 +1476,9 @@ def _batch_set_if_field(batch, fieldname: str, value: Any) -> None:
 
 
 def _batch_customer_price(batch_no: str) -> float:
-    meta = frappe.get_meta("Batch")
-    fields = [fieldname for fieldname in ("custom_printed_retail_price", "posa_batch_price") if meta.has_field(fieldname)]
-    if not fields:
+    if not frappe.get_meta("Batch").has_field("custom_printed_retail_price"):
         return 0.0
-    values = frappe.db.get_value("Batch", batch_no, fields, as_dict=True) or frappe._dict()
-    return flt(values.get("custom_printed_retail_price") or values.get("posa_batch_price") or 0, 6)
+    return flt(frappe.db.get_value("Batch", batch_no, "custom_printed_retail_price"), 6)
 
 
 def _create_inventory_count_batch(doc, row, segment, *, batch_no: str | None = None, auto_generated: bool = False) -> str:
@@ -1523,7 +1516,6 @@ def _create_inventory_count_batch(doc, row, segment, *, batch_no: str | None = N
     batch.item = row.item_code
     batch.expiry_date = getdate(expiry)
     _batch_set_if_field(batch, "custom_printed_retail_price", price)
-    _batch_set_if_field(batch, "posa_batch_price", price)
     _batch_set_if_field(batch, "custom_price_effective_date", nowdate())
     _batch_set_if_field(batch, "custom_price_updated_from_invoice", 0)
     _batch_set_if_field(batch, "custom_auto_generated", cint(auto_generated))

@@ -255,6 +255,16 @@ def _get_shift(
     return doc
 
 
+def _lock_shift_for_cash_review(name, *, require_active=False):
+    shift = _get_shift(name, require_active=require_active, for_update=True)
+    snapshot_revision = frappe.db.sql(
+        "select modified from `tabPharmacy Shift Closing` where name=%s", (name,),
+    )[0][0]
+    if snapshot_revision != shift.modified:
+        frappe.throw(_("Shift activity changed while waiting. Refresh the shift, recount cash, and review again."))
+    return shift
+
+
 def _shift_window(shift):
     start_time = get_datetime(
         shift.start_time or shift.creation
@@ -990,7 +1000,7 @@ def _sales_invoice_payment_rows(shift):
         FROM `tabSales Invoice Payment` sip
         INNER JOIN `tabSales Invoice` si
             ON si.name = sip.parent
-        WHERE si.docstatus = 1
+        WHERE si.docstatus = 1 AND si.company = %(company)s
           AND (
                 {invoice_shift_expr} = %(shift_name)s
                 OR (
@@ -1005,6 +1015,7 @@ def _sales_invoice_payment_rows(shift):
         """,
         {
             "shift_name": shift.name,
+            "company": shift.company,
             "start_time": start_time,
             "end_time": end_time,
         },
@@ -1579,7 +1590,7 @@ def _full_cashflow_report(shift):
         sales["net_sales"] += amount
         if amount < 0:
             sales["returns"] += abs(amount)
-        if mode == "cash":
+        if mode == "cash" or str(row.destination_account or "") == account:
             if amount >= 0:
                 sales["cash"] += amount
                 paid_to = payment_destinations.get(
@@ -1587,7 +1598,7 @@ def _full_cashflow_report(shift):
                 )
                 if paid_to and paid_to != account:
                     cash_sales_outside_till += amount
-            else:
+            elif not row.destination_account or row.destination_account == account:
                 cash_refunds_from_sales += abs(amount)
         elif mode in ("credit card", "card"):
             sales["card"] += amount
@@ -4419,7 +4430,7 @@ def _freeze_shift_for_review(
     review_notes=None,
 ):
     """Freeze an active shift inside the current database transaction."""
-    shift = _get_shift(shift.name, for_update=True)
+    shift = _lock_shift_for_cash_review(shift.name, require_active=True)
     if _shift_operational_state(shift) != ACTIVE_SHIFT:
         frappe.throw(_("Only an active shift can be moved to review."))
 
@@ -4692,7 +4703,7 @@ def rollover_shift(
     delivery orders to the new Delivery Shift. Sales Shift never changes.
     """
     frappe.only_for("System Manager")
-    shift = _get_shift(shift_name, require_active=True, for_update=True)
+    shift = _lock_shift_for_cash_review(shift_name, require_active=True)
 
     _validate_review_freeze_ready(shift)
 
@@ -5275,7 +5286,7 @@ def _close_shift_core(
     commit=True,
 ):
 
-    shift = _get_shift(shift_name, for_update=True)
+    shift = _lock_shift_for_cash_review(shift_name)
     shift_state = _shift_operational_state(shift)
     if shift_state != UNDER_REVIEW_SHIFT:
         frappe.throw(_("Start Review & Freeze before final shift close."))

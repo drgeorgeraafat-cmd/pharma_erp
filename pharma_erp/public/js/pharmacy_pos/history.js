@@ -16,6 +16,7 @@ window.HistoryManager = {
         dialog.show();
         dialog.get_field("history_html").$wrapper.html(this.shell());
         dialog.$wrapper.addClass("pharmacy-history-dialog");
+        dialog.__historyCustomer = customer.name;
         this.dialog = dialog;
         this.bind(dialog);
         await this.loadInvoices(dialog);
@@ -75,7 +76,13 @@ window.HistoryManager = {
     async loadInvoices(dialog) {
         const root = dialog.get_field("history_html").$wrapper[0];
         const holder = root.querySelector("#history-invoice-list");
-        const rows = await PharmacyAPI.getCustomerHistory(PharmacyPOS.state.customer.name, 50) || [];
+        let rows;
+        try {
+            rows = await PharmacyAPI.getCustomerHistory(dialog.__historyCustomer, 50) || [];
+        } catch {
+            holder.textContent = __("Customer history could not be loaded. Close and reopen Customer History to retry.");
+            return;
+        }
         dialog.__historyInvoices = rows;
         if (!rows.length) {
             holder.innerHTML = '<div class="empty-state">No invoices found.</div>';
@@ -100,12 +107,23 @@ window.HistoryManager = {
         const root = dialog.get_field("history_html").$wrapper[0];
         const holder = root.querySelector("#history-invoice-detail");
         holder.innerHTML = '<div class="loading-state">Loading invoice...</div>';
-        const details = await PharmacyAPI.getInvoiceHistoryDetails(row.name);
+        const request = Symbol();
+        dialog.__detailRequest = request;
+        let details;
+        try {
+            details = await PharmacyAPI.getInvoiceHistoryDetails(row.name, dialog.__historyCustomer);
+        } catch {
+            if (dialog.__detailRequest === request) {
+                holder.textContent = __("Invoice details could not be loaded. Select the invoice to retry.");
+            }
+            return;
+        }
+        if (dialog.__detailRequest !== request) return;
         const items = details?.items || [];
         holder.innerHTML = `
             <div class="history-detail-header">
                 <div><h4>${frappe.utils.escape_html(details.name)}</h4><span>${frappe.utils.escape_html(details.posting_date || "")} · ${frappe.utils.escape_html(details.status || "")}</span></div>
-                <div><strong>${format_currency(details.grand_total || 0)}</strong><a class="btn btn-sm btn-default" target="_blank" href="/app/sales-invoice/${encodeURIComponent(details.name)}">Open Invoice</a></div>
+                <div><strong>${format_currency(details.grand_total || 0)}</strong><a class="btn btn-sm btn-default" target="_blank" rel="noopener" href="${frappe.utils.escape_html(PrintManager.printUrl(details.name, false))}">${__("Receipt")}</a></div>
             </div>
             ${flt(details.delivery_fee || 0) > 0 || details.delivery_zone ? `<div class="history-delivery-summary"><span>Zone: <strong>${frappe.utils.escape_html(details.delivery_zone || "")}</strong></span><span>Fee: <strong>${format_currency(details.delivery_fee || 0)}</strong></span><span>${frappe.utils.escape_html(details.delivery_fee_rule || "")}</span></div>` : ""}
             <div class="table-responsive">
@@ -133,7 +151,14 @@ window.HistoryManager = {
         if (dialog.__purchasedLoaded && !force) return;
         holder.innerHTML = '<div class="loading-state">Loading purchased items...</div>';
         const days = cint(root.querySelector("#purchased-period")?.value || 0);
-        const rows = await PharmacyAPI.getCustomerPurchasedItems(PharmacyPOS.state.customer.name, days, 300) || [];
+        let rows;
+        try {
+            rows = await PharmacyAPI.getCustomerPurchasedItems(dialog.__historyCustomer, days, 300) || [];
+        } catch {
+            holder.textContent = __("Purchased Items could not be loaded. Reopen the tab to retry.");
+            dialog.__purchasedLoaded = false;
+            return;
+        }
         dialog.__purchasedItems = rows;
         dialog.__purchasedLoaded = true;
         this.renderPurchased(dialog, rows);
