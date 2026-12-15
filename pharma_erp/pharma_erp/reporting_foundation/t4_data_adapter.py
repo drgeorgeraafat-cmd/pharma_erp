@@ -89,6 +89,7 @@ def adapt_snapshot(
     to_date: str,
     fee_account: str,
     cogs_account: str,
+    verified_zero_sle_ids: frozenset[str] = frozenset(),
 ) -> AdaptedSnapshot:
     """Transform scoped read-only DB rows into kernel records; never access DB.
 
@@ -164,6 +165,7 @@ def adapt_snapshot(
         candidates: dict[tuple[str, str], tuple[Decimal, str]] = {}
         failures: dict[tuple[str, str], str] = {}
         expected_invoice_cost = Decimal("0")
+        has_nonzero_movement = False
         for row in stock_rows:
             line = _nonempty(row, "line_id")
             key = (invoice, line)
@@ -188,13 +190,22 @@ def adapt_snapshot(
                         or _nonempty(sle, "warehouse") != str(row["warehouse"])
                     ):
                         raise T4ContractError("SLE item/warehouse mismatch")
-                    actual_qty += _decimal(_required(sle, "actual_qty"))
-                    value_change += _decimal(_required(sle, "stock_value_difference"))
-                    ids.append(_nonempty(sle, "sle_id"))
+                    quantity = _decimal(_required(sle, "actual_qty"))
+                    movement = _decimal(_required(sle, "stock_value_difference"))
+                    sle_id = _nonempty(sle, "sle_id")
+                    if movement == 0 and (sle_id not in verified_zero_sle_ids or quantity * expected_qty >= 0):
+                        raise T4ContractError("Zero cost requires verified positive or negative stock movement")
+                    actual_qty += quantity
+                    value_change += movement
+                    has_nonzero_movement |= movement != 0
+                    ids.append(sle_id)
                 if expected_qty == 0 or abs(actual_qty + expected_qty) > _TOL_QTY:
                     failures[key] = AMBIGUOUS
                     continue
                 signed_cost = -value_change
+                if signed_cost == 0 and any(sle_id not in verified_zero_sle_ids for sle_id in ids):
+                    failures[key] = AMBIGUOUS
+                    continue
                 expected_invoice_cost += signed_cost
                 candidates[key] = (signed_cost, "Direct SLE:" + ",".join(sorted(ids)))
             except T4ContractError:
@@ -204,8 +215,10 @@ def adapt_snapshot(
         matched_all = not failures and len(candidates) == len(stock_rows)
         cogs_present = invoice in cogs_by_invoice
         cogs_reconciled = (
-            matched_all and cogs_present and not orphan and
-            abs(cogs_by_invoice[invoice] - expected_invoice_cost) <= _TOL_MONEY
+            matched_all and not orphan and
+            (abs(cogs_by_invoice[invoice] - expected_invoice_cost) <= _TOL_MONEY
+             if has_nonzero_movement and cogs_present else
+             not has_nonzero_movement and cogs_by_invoice.get(invoice, 0) == 0)
         )
         for row in stock_rows:
             key = (invoice, _nonempty(row, "line_id"))
@@ -216,7 +229,8 @@ def adapt_snapshot(
                 status_by_line[key] = (
                     VERIFIED,
                     amount,
-                    f"{sle_evidence}; Invoice COGS GL:{cogs_account}",
+                    (f"{sle_evidence}; Invoice COGS GL:{cogs_account}" if has_nonzero_movement
+                     else f"{sle_evidence}; Verified zero FIFO valuation and stock GL"),
                 )
             else:
                 # Missing/partial invoice COGS or orphaned SLE => never Verified.

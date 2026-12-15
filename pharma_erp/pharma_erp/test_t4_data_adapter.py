@@ -8,6 +8,8 @@ from pharma_erp.pharma_erp.reporting_foundation.t4_data_adapter import adapt_sna
 from pharma_erp.pharma_erp.reporting_foundation.t4_profit_return_fee import (
     AMBIGUOUS, MISSING_COST, VERIFIED, T4ContractError,
 )
+from pharma_erp.pharma_erp.reporting_foundation.t4_live_report import measures
+from pharma_erp.pharma_erp.reporting_foundation.t4_zero_cost_fifo import matches_zero_fifo, stock_gl_agrees
 
 
 class T4AdapterTests(unittest.TestCase):
@@ -37,11 +39,12 @@ class T4AdapterTests(unittest.TestCase):
                     company="Cure", account="Other Income - C",
                     posting_date="2026-11-20", debit=0, credit=amount, is_cancelled=0)
 
-    def run_adapt(self, sales, sle=(), cogs=(), gl=()):
+    def run_adapt(self, sales, sle=(), cogs=(), gl=(), *, zero_ids=()):
         return adapt_snapshot(sales, sle, cogs, gl, company="Cure",
                              from_date="2026-11-01", to_date="2026-11-30",
                              fee_account="Other Income - C",
-                             cogs_account="Cost of Goods Sold - C")
+                             cogs_account="Cost of Goods Sold - C",
+                             verified_zero_sle_ids=frozenset(zero_ids))
 
     def test_direct_sle_and_cogs_verify_cost(self):
         x = self.run_adapt([self.invoice()], [self.sle()], [self.cogs()])
@@ -135,11 +138,84 @@ class T4AdapterTests(unittest.TestCase):
         with self.assertRaises(T4ContractError):
             self.run_adapt([row], [self.sle(detail="PACKED-1")], [])
 
-    def test_zero_cost_requires_real_sle_and_gl(self):
+    def test_zero_cost_requires_attributable_stock_and_valuation_proof(self):
         x = self.run_adapt([self.invoice()], [self.sle(change=0)], [self.cogs(amount=0)])
-        self.assertEqual(x.sale_lines[0].cost_status, VERIFIED)
+        self.assertEqual(x.sale_lines[0].cost_status, AMBIGUOUS)
         y = self.run_adapt([self.invoice()], [], [self.cogs(amount=0)])
         self.assertEqual(y.sale_lines[0].cost_status, MISSING_COST)
+
+    def test_verified_zero_cost_sale_without_gl(self):
+        result = self.run_adapt([self.invoice()], [self.sle(change=0)], zero_ids=("SLE-1",))
+        self.assertEqual(result.sale_lines[0].cost_status, VERIFIED)
+        self.assertEqual(measures(result.sale_lines)["cogs"], 0)
+        self.assertEqual(measures(result.sale_lines)["gross_profit"], 300)
+        self.assertEqual(measures(result.sale_lines)["margin"], 100)
+
+    def test_verified_partial_zero_cost_return(self):
+        result = self.run_adapt([self.invoice(qty="-0.2", value=-60, is_return=1)],
+                                [self.sle(actual="0.2", change=0)], zero_ids=("SLE-1",))
+        totals = measures(result.sale_lines)
+        self.assertEqual(totals["net_sales"], -60)
+        self.assertEqual(totals["cogs"], 0)
+        self.assertEqual(totals["gross_profit"], -60)
+        self.assertEqual(totals["margin"], -100)
+
+    def test_verified_zero_cannot_cover_missing_nonzero_gl(self):
+        rows = [self.invoice(), self.invoice(row="ITEM-2")]
+        sle = [self.sle(change=0), self.sle(name="SLE-2", detail="ITEM-2")]
+        good = self.run_adapt(rows, sle, [self.cogs()], zero_ids=("SLE-1",))
+        self.assertEqual([row.cost_status for row in good.sale_lines], [VERIFIED, VERIFIED])
+        self.assertEqual(measures(good.sale_lines)["gross_profit"], 400)
+        for cogs, proof in [((), ("SLE-1",)), ([self.cogs()], ())]:
+            with self.subTest(cogs=cogs, proof=proof):
+                denied = self.run_adapt(rows, sle, cogs, zero_ids=proof)
+                self.assertIsNone(measures(denied.sale_lines)["cogs"])
+
+    def test_zero_proof_never_converts_missing_amount_or_offsetting_values(self):
+        missing = self.run_adapt([self.invoice()], [self.sle(change=None)], zero_ids=("SLE-1",))
+        offset = self.run_adapt([self.invoice(qty=2)], [self.sle(change=-25), self.sle(change=25, name="SLE-2")],
+                                [self.cogs(amount=0)])
+        for snapshot in (missing, offset):
+            self.assertIsNone(measures(snapshot.sale_lines)["gross_profit"])
+
+
+class ZeroFifoEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        identity = dict(item_code="DRUG", warehouse="Stores - C")
+        self.line = dict(**identity, qty="0.2", conversion_factor=5, stock_qty=1, stock_uom="Box", is_return=0,
+                         has_serial_no=0, has_batch_no=0, batch_no=None, serial_and_batch_bundle=None)
+        self.previous = dict(**identity, stock_value=210, qty_after_transaction=3, stock_queue="[[2, 0], [1, 210]]")
+        self.movement = dict(**identity, stock_value=210, qty_after_transaction=2, stock_queue="[[1, 0], [1, 210]]",
+                             actual_qty=-1, outgoing_rate=0, stock_value_difference=0, stock_uom="Box", batch_no=None,
+                             serial_and_batch_bundle=None)
+
+    def test_zero_fifo_sale_and_return(self):
+        self.assertTrue(matches_zero_fifo(self.line, self.movement, self.previous))
+        returned = dict(self.line, qty="-0.04", stock_qty="-0.2", is_return=1)
+        incoming = dict(self.movement, actual_qty="0.2", incoming_rate=0, qty_after_transaction="3.2",
+                        stock_queue="[[2, 0], [1, 210], [0.2, 0]]")
+        self.assertTrue(matches_zero_fifo(returned, incoming, self.previous))
+
+    def test_missing_or_contradictory_valuation(self):
+        for updates in (dict(stock_queue=None), dict(stock_value=200), dict(stock_value_difference=None),
+                        dict(outgoing_rate=1), dict(stock_queue="[[2, 0]]"), dict(stock_uom="Strip"),
+                        dict(actual_qty=-2), dict(warehouse="Other"), dict(item_code="OTHER"), dict(batch_no="WRONG")):
+            with self.subTest(updates=updates):
+                self.assertFalse(matches_zero_fifo(self.line, dict(self.movement, **updates), self.previous))
+        paid_layer_first = dict(self.previous, stock_queue="[[1, 210], [2, 0]]")
+        self.assertFalse(matches_zero_fifo(self.line, self.movement, paid_layer_first))
+        self.assertFalse(matches_zero_fifo(dict(self.line, conversion_factor=1), self.movement, self.previous))
+
+    def test_zero_value_gl_cannot_offset_or_attach_contradictory_cost_to_zero_line(self):
+        postings = [dict(side="inventory", debit=0, credit=20, voucher_detail_no="PAID"),
+                    dict(side="expense", debit=20, credit=0, voucher_detail_no="PAID")]
+        self.assertTrue(stock_gl_agrees([self.movement], [], {"ZERO"}))
+        for invalid in (postings, [*postings, dict(side="inventory", debit=20, credit=0, voucher_detail_no=None)]):
+            self.assertFalse(stock_gl_agrees([self.movement], invalid, {"ZERO"}))
+        mixed = [self.movement, dict(self.movement, stock_value_difference=-20)]
+        self.assertTrue(stock_gl_agrees(mixed, postings, {"ZERO"}))
+        self.assertFalse(stock_gl_agrees(mixed, [], {"ZERO"}))
+        self.assertFalse(stock_gl_agrees(mixed, [dict(row, voucher_detail_no="ZERO") for row in postings], {"ZERO"}))
 
 
 if __name__ == "__main__":

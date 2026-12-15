@@ -16,6 +16,7 @@ from .t4_extraction_completeness import T4ExpectedSourceIds, verify_t4_extractio
 from .t4_profit_return_fee import VERIFIED
 from .t4_report_scope_gate import authorize_raw_report_scope
 from .t4_runtime_access import authorize_live_request
+from .t4_zero_cost_fifo import verified_zero_cost_movements
 
 
 COMPANY = 'Cure'
@@ -42,7 +43,7 @@ DETAIL_COLUMNS = (
 )
 GROUP_KEYS = ('item_code', 'item_name', 'item_group', 'warehouse')
 PRODUCT_FILTERS = ('warehouse', 'item', 'item_group', 'search')
-TABLES = ('tabSales Invoice', 'tabSales Invoice Item', 'tabStock Ledger Entry', 'tabGL Entry', 'tabItem')
+TABLES = ('tabSales Invoice', 'tabSales Invoice Item', 'tabStock Ledger Entry', 'tabGL Entry', 'tabItem', 'tabAccount')
 CENT = Decimal('.01')
 
 
@@ -130,12 +131,40 @@ def authorize_selection(filters, mode):
     return outputs
 
 
+def relevant_invoices(db, filters, where, scope):
+    """Select whole vouchers by matching a stocked line before checking the voucher."""
+    predicates = ['p.parent=si.name', 'item.is_stock_item=1']
+    values = []
+    for key, column in (('warehouse', 'p.warehouse'), ('item', 'p.item_code'), ('item_group', 'item.item_group')):
+        if value := filters.get(key):
+            predicates.append(f'BINARY {column}=BINARY %s')
+            values.append(value)
+    product_from = 'FROM `tabSales Invoice Item` p JOIN `tabItem` item ON item.name=p.item_code'
+    if search := filters.get('search'):
+        # Free text uses the same permission-aware Item catalog as autocomplete.
+        clause = ' AND '.join(predicates)
+        names = db.sql(f'''SELECT DISTINCT p.item_code {product_from}
+            JOIN `tabSales Invoice` si ON si.name=p.parent WHERE {where} AND {clause}''', (*scope, *values))
+        matches = search_readable_item_master(search, names={name for name, in names}, limit=None)
+        if not matches:
+            return None
+        predicates.append('p.item_code IN %s')
+        values.append(tuple(row.name for row in matches))
+    clause = ' AND '.join(predicates)
+    return f'{where} AND EXISTS (SELECT 1 {product_from} WHERE {clause})', (*scope, *values)
+
+
 def source_rows(db, filters):
-    """Read canonical IDs before their detail, without applying product filters."""
+    """Extract all rows and accounting evidence of each relevant invoice."""
     scope = (COMPANY, BRANCH, filters['from_date'], filters['to_date'])
     where = '''si.company=%s AND si.custom_pharmacy_branch=%s AND si.docstatus=1
                AND COALESCE(si.is_opening,'No') <> 'Yes'
                AND si.posting_date BETWEEN %s AND %s'''
+    if any(filters.get(key) for key in PRODUCT_FILTERS):
+        selected = relevant_invoices(db, filters, where, scope)
+        if selected is None:
+            return None
+        where, scope = selected
     headers = db.sql(f'SELECT si.name FROM `tabSales Invoice` si WHERE {where} ORDER BY si.name LIMIT 501', scope)
     if not headers:
         return None
@@ -156,10 +185,13 @@ def source_rows(db, filters):
     items = tuple(db.sql(f'''SELECT i.parent AS invoice,i.name AS line_id,i.item_code,
         item.item_name,item.item_group,item.is_stock_item,si.company,si.custom_pharmacy_branch AS branch,
         si.posting_date,si.docstatus,si.is_return,si.update_stock,si.base_net_total,
-        i.base_net_amount,i.stock_qty,i.stock_uom,i.warehouse,i.income_account {item_from}
+        i.base_net_amount,i.stock_qty,i.stock_uom,i.warehouse,i.income_account,i.expense_account,
+        i.qty,i.conversion_factor,i.batch_no,i.serial_and_batch_bundle,item.has_batch_no,item.has_serial_no {item_from}
         JOIN `tabItem` item ON item.name=i.item_code WHERE {where} ORDER BY i.parent,i.name''', scope, as_dict=True))
     sle = tuple(db.sql(f'''SELECT s.name AS sle_id,s.voucher_type,s.voucher_no,s.voucher_detail_no,s.company,
-        s.is_cancelled,s.item_code,s.warehouse,s.actual_qty,s.stock_uom,s.stock_value_difference,s.posting_date
+        s.is_cancelled,s.item_code,s.warehouse,s.actual_qty,s.stock_uom,s.stock_value_difference,s.posting_date,
+        s.posting_datetime,s.creation,s.qty_after_transaction,s.stock_value,s.stock_queue,s.incoming_rate,
+        s.outgoing_rate,s.batch_no,s.serial_and_batch_bundle
         {sle_from} ORDER BY s.name''', scope, as_dict=True))
     cogs, fees = (tuple(db.sql(f'''SELECT g.name AS gl_id,g.voucher_type,g.voucher_no,g.company,g.posting_date,
         g.account,g.is_cancelled,g.debit,g.credit {gl_from} ORDER BY g.name''', (*scope, account), as_dict=True))
@@ -169,8 +201,8 @@ def source_rows(db, filters):
     return items, sle, cogs, fees
 
 
-def verified_amounts(items, sle, cogs, fees, filters):
-    authorize_raw_report_scope(company=COMPANY, branch=BRANCH, from_date=filters['from_date'],
+def verified_amounts(db, items, sle, cogs, fees, filters):
+    certificate = authorize_raw_report_scope(company=COMPANY, branch=BRANCH, from_date=filters['from_date'],
         to_date=filters['to_date'], invoice_rows=items, sle_rows=sle, cogs_gl_rows=cogs, fee_gl_rows=fees,
         cogs_account=COGS, fee_account=FEE, allow_administrator=True)
     totals = defaultdict(Decimal)
@@ -184,8 +216,14 @@ def verified_amounts(items, sle, cogs, fees, filters):
             or any(row['company'] != COMPANY or row['posting_date'] != dates[row['voucher_no']]
                    for row in (*sle, *cogs, *fees))):
         raise T4AccessDenied('Invoice and ledger source totals or dates disagree')
+    warehouses = {row['warehouse'] for row in items if row['is_stock_item'] and row['warehouse']}
+    if any(not frappe.get_doc('Warehouse', name).has_permission('read', user=certificate.user)
+           for name in warehouses):
+        raise T4AccessDenied('A contributing warehouse is outside permitted scope')
+    zero_cost = verified_zero_cost_movements(db, items, sle, certificate.user, COMPANY, COGS)
     return adapt_snapshot(items, sle, cogs, fees, company=COMPANY, from_date=filters['from_date'],
-                          to_date=filters['to_date'], fee_account=FEE, cogs_account=COGS)
+                          to_date=filters['to_date'], fee_account=FEE, cogs_account=COGS,
+                          verified_zero_sle_ids=zero_cost)
 
 
 def money(value):
@@ -196,8 +234,9 @@ def measures(lines):
     sales = sum((row.base_net_amount for row in lines if not row.is_return), Decimal(0))
     returns = sum((row.base_net_amount for row in lines if row.is_return), Decimal(0))
     net = sales + returns
-    complete = all(row.cost_status == VERIFIED and row.signed_verified_cost
-                   and (row.signed_verified_cost < 0) == row.is_return for row in lines)
+    complete = all(row.cost_status == VERIFIED and row.signed_verified_cost is not None
+                   and (row.signed_verified_cost == 0 or (row.signed_verified_cost < 0) == row.is_return)
+                   for row in lines)
     cost = sum((row.signed_verified_cost for row in lines), Decimal(0)) if complete else None
     gp = net - cost if cost is not None else None
     return dict(sales=sales, returns=returns, net_sales=net, cogs=cost, gross_profit=gp,
@@ -324,7 +363,7 @@ def calculate(raw, mode):
         if sources is None:
             report = projection(filters)
         else:
-            verified = verified_amounts(*sources, filters)
+            verified = verified_amounts(db, *sources, filters)
             items = sources[0]
             if mode != 'screen':
                 invoices = {row['invoice'] for row in items}
