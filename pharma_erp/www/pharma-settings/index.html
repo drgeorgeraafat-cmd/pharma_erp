@@ -1,0 +1,96 @@
+{% set ar = locale == "ar" %}
+{% set title = "مركز الإعدادات" if ar else "Settings Center" %}
+{% set brand = "الهوية والمظهر" if ar else "Branding & Appearance" %}
+{% set preview = "معاينة" if ar else "Preview" %}
+{% macro option(key,en,arabic,choices) %}
+<label>{{ arabic if ar else en }}
+<select name="{{ key }}">{% for value,label,translation in choices %}
+<option value="{{ value }}">{{ translation if ar else label }}</option>
+{% endfor %}</select></label>
+{% endmacro %}
+<!doctype html>
+<html dir="{{ 'rtl' if ar else 'ltr' }}" lang="{{ locale }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src data:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>{{ title }} · {{ brand_name | e }}</title>
+<link rel="stylesheet" href="/assets/pharma_erp/personnel/fonts.css">
+<link rel="stylesheet" href="/assets/pharma_erp/appearance/settings.css">
+<link rel="stylesheet" href="/assets/pharma_erp/appearance/shared.css">
+<script defer src="/assets/pharma_erp/appearance/shared.js"></script>
+<script defer src="/assets/pharma_erp/appearance/settings.js?v=branding-r1"></script>
+</head>
+<body data-brand="{{ brand_json | forceescape }}" data-factory="{{ factory_json | forceescape }}" data-revision="{{ revision | e }}" data-form-token="{{ form_token | e }}">
+<header>
+ <a href="/pharma-home?locale={{ locale }}" data-identity>{{ brand_name | e }}</a>
+ <a href="/pharma-home?locale={{ locale }}">{{ "الرئيسية" if ar else "Home" }}</a>
+ <a class="button" href="?locale={{ 'en' if ar else 'ar' }}">{{ "English" if ar else "العربية" }}</a>
+</header>
+<div class="layout">
+ <aside><h2>{{ title }}</h2>
+ <a href="#branding" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20q4 0 2-4t4-4q5 0 3-6a10 10 0 0 0-9-6Z"/><circle cx="7" cy="10" r="1"/><circle cx="12" cy="7" r="1"/><circle cx="17" cy="9" r="1"/></svg>{{ brand }}</a>
+ <details id="future"><summary>{{ "أقسام مخططة" if ar else "Planned sections" }}</summary>
+ <ul>{% for label in planned %}<li>{{ label }}</li>{% endfor %}</ul></details>
+ </aside>
+ <main id="branding">
+ <h1>{{ brand }}</h1>
+ <p class="intro">{{ "إعدادات عامة للرئيسية ومركز الإعدادات وشؤون الموظفين فقط. لا تتغير الفواتير أو أسماء الشركات القانونية." if ar else "Organization defaults for Home, Settings and Personnel. Invoices and legal names stay unchanged." }}</p>
+ {% if invalid %}<p class="warning">{{ "تعذر قراءة الهوية المحفوظة. تظهر الإعدادات الافتراضية." if ar else "Saved appearance is invalid. Factory defaults are shown." }}</p>{% endif %}
+ <form autocomplete="off">
+ <fieldset id="editor">
+ <section>
+ <h2>{{ "هوية الصيدلية" if ar else "Pharmacy identity" }}</h2>
+ <div class="pair">
+ <label>{{ "الاسم بالإنجليزية" if ar else "English display name" }}<input name="name_en" dir="ltr" maxlength="60" required></label>
+ <label>{{ "الاسم بالعربية" if ar else "Arabic display name" }}<input name="name_ar" dir="rtl" maxlength="60" required></label>
+ </div>
+ <div class="upload">
+ <div id="logo" data-identity></div>
+ <div><strong>{{ "الشعار الرسمي" if ar else "Official logo" }}</strong>
+ <small>{{ "صورة PNG أو JPEG أو WebP بحد أقصى ٢ ميجابايت" if ar else "PNG, JPEG or WebP · Up to 2 MB" }}</small>
+ <input type="file" id="picker" accept="image/png,image/jpeg,image/webp" hidden>
+ <div class="tools"><button type="button" id="choose">{{ "اختيار صورة" if ar else "Choose image" }}</button>
+ <button type="button" id="remove">{{ "إزالة" if ar else "Remove" }}</button></div></div>
+ </div>
+ </section>
+ <section>
+ <h2>{{ "الألوان" if ar else "Color palette" }}</h2>
+ <div class="colors">
+ {% for key,en,arabic in [('primary','Primary','الرئيسي'),('accent','Accent','التمييز'),('background','Background','الخلفية')] %}
+ <div><label for="{{ key }}">{{ arabic if ar else en }}</label><div class="swatch">
+ <input type="color" id="{{ key }}" data-for="{{ key }}" aria-label="{{ arabic if ar else en }}">
+ <input dir="ltr" name="{{ key }}" aria-label="{{ arabic if ar else en }} HEX" maxlength="7" pattern="#[a-fA-F0-9]{6}" required></div></div>
+ {% endfor %}
+ </div>
+ <small>{{ "يُضبط تباين النص تلقائيًا لتسهيل القراءة." if ar else "Text contrast adjusts automatically for readability." }}</small>
+ </section>
+ <section>
+ <h2>{{ "تفضيلات الواجهة" if ar else "Interface defaults" }}</h2>
+ <div class="pair">
+ {{ option('navigation','Navigation','مظهر القائمة',[('light','Light','فاتح'),('tinted','Tinted','ملوّن'),('dark','Dark','داكن')]) }}
+ {{ option('font','Text size','حجم النص',[('15','15 px','15 px'),('16','16 px','16 px'),('17','17 px','17 px'),('18','18 px','18 px')]) }}
+ {{ option('language','Default language','اللغة الافتراضية',[('auto','User language','لغة المستخدم'),('en','English','English'),('ar','العربية','العربية')]) }}
+ {{ option('sidebar','Desktop sidebar','القائمة الجانبية للكمبيوتر',[('expanded','Expanded','موسّعة'),('collapsed','Collapsed','مصغّرة')]) }}
+ </div>
+ </section>
+ </fieldset>
+ <div class="preview-wrap"><section class="live">
+ <h2>{{ "معاينة مباشرة" if ar else "Live preview" }}</h2>
+ <div class="sample">
+  <div class="sample-head" data-identity></div>
+  <div class="sample-body"><div class="sample-side"><i></i><i></i><i></i><i></i></div>
+   <div class="sample-main"><strong></strong><div class="tile"></div><div class="inventory"></div></div>
+  </div>
+ </div>
+ <button type="button" id="preview">{{ preview }}</button>
+ </section>
+ <button type="button" id="reset">{{ "استعادة الإعدادات الافتراضية" if ar else "Restore defaults" }}</button>
+ </div>
+ <footer><span role="status" aria-live="polite"></span><button type="button" id="cancel">{{ "إلغاء" if ar else "Cancel" }}</button><button class="primary" type="submit">{{ "حفظ" if ar else "Save" }}</button></footer>
+ </form>
+ </main>
+</div>
+<dialog><button type="button" id="close">{{ "إغلاق" if ar else "Close" }}</button></dialog>
+</body>
+</html>

@@ -1,0 +1,36 @@
+#pharma-home-brand {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-weight: 700;
+	color: var(--text-color, inherit);
+	min-width: 0;
+}
+#pharma-home-brand bdi {
+	max-width: min(14vw, 12rem);
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+#pharma-home-brand img {
+	width: auto;
+	height: auto;
+	max-width: min(15vw, 84px);
+	max-height: 32px;
+	object-fit: contain;
+}
+#pharma-home-brand .monogram {
+	display: grid;
+	place-items: center;
+	width: 30px;
+	height: 30px;
+	background: var(--primary);
+	color: var(--on-primary);
+	border-radius: 31%;
+	box-shadow: inset 0 -4px var(--accent);
+}
+@media (max-width: 991px) {
+	#pharma-home-brand bdi {
+		display: none;
+	}
+}

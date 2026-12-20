@@ -64,6 +64,7 @@ const data = [
 		acc === 2 ? "" : name.split("|")[0].toLowerCase().replace(" ", ".") + "@example.invalid",
 }));
 const labels = {
+	lifecycle: "Account lifecycle|دورة حياة الحساب",
 	employees: "Employees|الموظفون",
 	users: "Users|المستخدمون",
 	review: "Offboarding|إنهاء الخدمة",
@@ -586,11 +587,14 @@ function render() {
 	document.documentElement.lang = ar ? "ar" : "en";
 	document.documentElement.dir = ar ? "rtl" : "ltr";
 	const preview = t("Fictional preview|معاينة وهمية");
-	document.title = preview + " · Pharma ERP";
+	const locale = ar ? "ar" : "en";
+	const label = labels[document.body.dataset.view];
+	document.title = [preview, t(label), PharmaAppearance.name(locale)].join(" · ");
 	document.querySelector("header").innerHTML =
-		`<div class="wrap"><div class="row logo" dir="ltr"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#ed610d"/><path d="M20 10v20M10 20h20" stroke="white" stroke-linecap="round" stroke-width="7"/></svg><span><b>Pharma</b> <b>ERP</b></span></div>
+		`<div class="wrap"><div class="row logo" data-identity></div>
 
  ${menu()}${btn("lang", icon("globe") + t("العربية|English"))}</div>`;
+	PharmaAppearance.identity(document.querySelector("header [data-identity]"), locale);
 	const content =
 		page === "wizard"
 			? wizard()

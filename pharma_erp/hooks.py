@@ -26,7 +26,11 @@ app_license = "mit"
 
 # include js, css files in header of desk.html
 # app_include_css = "/assets/pharma_erp/css/pharma_erp.css"
-# app_include_js = "/assets/pharma_erp/js/pharma_erp.js"
+app_include_js = [
+    "/assets/pharma_erp/appearance/shared.js?v=branding-r1",
+    "/assets/pharma_erp/home/desk.js?v=branding-r1",
+]
+app_include_css = ["/assets/pharma_erp/home/desk.css?v=branding-r1"]
 
 # include js, css files in header of web template
 # web_include_css = "/assets/pharma_erp/css/pharma_erp.css"
@@ -201,6 +205,7 @@ app_license = "mit"
 # after_request = ["pharma_erp.utils.after_request"]
 
 after_request = [
+    "pharma_erp.home_navigation.private_response",
     "pharma_erp.customer_order_tracking.apply_customer_tracking_response_headers",
     "pharma_erp.customer_account.apply_customer_account_response_headers",
     "pharma_erp.customer_order_notifications.apply_customer_notification_response_headers",
@@ -759,6 +764,7 @@ auth_hooks = [
     "pharma_erp.pharma_erp.pos_shift_posting.authorize_request",
 ]
 extend_bootinfo = [
+    "pharma_erp.home_navigation.desk_return",
     "pharma_erp.pharma_erp.stock_operator_access.configure_operator_desk",
     "pharma_erp.pharma_erp.pos_shift_posting.configure_desk",
 ]

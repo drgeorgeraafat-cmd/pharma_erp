@@ -1,0 +1,165 @@
+body {
+	background: var(--canvas, #f6f7f9);
+}
+[data-identity] {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+	font-weight: 750;
+	color: #202b3b;
+	letter-spacing: normal;
+}
+[data-identity] bdi {
+	display: block;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	max-width: 100%;
+}
+[data-identity] img {
+	width: auto;
+	height: auto;
+	max-width: min(104px, 23vw);
+	max-height: 44px;
+	object-fit: contain;
+}
+.monogram {
+	width: 2.05em;
+	height: 2.05em;
+	flex: none;
+	display: grid;
+	place-items: center;
+	background: var(--primary);
+	color: var(--on-primary);
+	border-radius: 31%;
+	font-weight: 800;
+	line-height: 1;
+	box-shadow: inset 0 -4px var(--accent);
+}
+:focus-visible {
+	outline: 3px solid var(--rust);
+	outline-offset: 2px;
+	box-shadow: 0 0 0 2px white;
+}
+[data-navigation="tinted"] :is(aside, .sample-side) {
+	background: var(--tint);
+}
+[data-navigation="dark"] :is(aside, .sample-side) {
+	background: #202b3b;
+	color: white;
+}
+[data-navigation="dark"] aside nav :is(a, h2, svg) {
+	color: white;
+}
+[data-navigation="dark"] aside nav a:is(:hover, [aria-current]) {
+	color: var(--rust);
+	background: var(--pale);
+}
+[data-navigation="dark"] aside nav a:is(:hover, [aria-current]) svg {
+	color: var(--rust);
+}
+body.personnel {
+	font-size: var(--base-size);
+}
+.personnel .logo {
+	max-width: 30%;
+	letter-spacing: normal;
+}
+.personnel .primary {
+	background: var(--primary);
+	color: var(--on-primary);
+}
+.personnel .primary:hover {
+	background: var(--rust);
+	color: white;
+}
+.personnel .active .num {
+	background: var(--primary);
+	color: var(--on-primary);
+}
+.personnel > .wrap > .destination,
+.personnel .section-nav .destination,
+.personnel main > .destination {
+	color: var(--on-canvas);
+}
+.personnel .title :is(h1, p) {
+	color: var(--on-canvas);
+}
+.personnel .panel .title :is(h1, p) {
+	color: var(--ink);
+}
+.personnel > .wrap > .destination:hover,
+.personnel .section-nav .destination:hover,
+.personnel main > .destination:hover {
+	background: var(--pale);
+	color: var(--rust);
+}
+.personnel .logo img {
+	max-width: 76px;
+}
+html[data-navigation="tinted"] .personnel header {
+	background: var(--tint);
+}
+html[data-navigation="dark"] .personnel header {
+	background: #202b3b;
+}
+html[data-navigation="dark"] .personnel header :is(.logo, nav button, .destination) {
+	color: white;
+}
+html[data-navigation="dark"] .personnel header :is(nav button, .destination):hover {
+	color: var(--rust);
+	background: var(--pale);
+}
+@media (max-width: 850px) {
+	.personnel .logo {
+		max-width: 42%;
+	}
+}
+@media (max-width: 620px) {
+	[data-identity] {
+		gap: 6px;
+	}
+	[data-identity] img {
+		max-height: 34px;
+		max-width: min(60px, 16vw);
+	}
+	.personnel .logo {
+		max-width: 40%;
+	}
+	.personnel:is([data-view="wizard"], [data-view="review"], [data-view="lifecycle"]) .logo {
+		max-width: calc(100% - 108px);
+	}
+	.personnel .logo img {
+		max-width: 48px;
+	}
+	.personnel header .wrap {
+		flex-wrap: wrap;
+	}
+	.personnel main {
+		font-size: min(15px, var(--base-size));
+	}
+}
+
+.personnel .wizard .steps {
+	background: white;
+	color: var(--ink);
+	padding: 10px;
+	border-radius: 12px;
+}
+.personnel main > .back,
+.personnel .wizard > .back {
+	color: var(--on-canvas);
+}
+.personnel .notice {
+	color: var(--rust);
+}
+.personnel .steps .row:not(.active) {
+	color: #536074;
+}
+.personnel .box .title :is(h1, p) {
+	color: var(--ink);
+}
+.personnel .primary:hover {
+	border-color: var(--rust);
+}

@@ -284,11 +284,12 @@ function render() {
 		page = home ? "administration" : selected ? "details" : current;
 	document.documentElement.lang = ar ? "ar" : "en";
 	document.documentElement.dir = ar ? "rtl" : "ltr";
-	document.title = t(labels[page]) + " · Pharma ERP";
+	document.title = t(labels[page]) + " · " + PharmaAppearance.name(ar ? "ar" : "en");
 	document.querySelector("header").innerHTML =
-		`<div class="wrap"><div class="row logo" dir="ltr"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#ed610d"/><path d="M20 10v20M10 20h20" stroke="white" stroke-linecap="round" stroke-width="7"/></svg><span><b>Pharma</b> <b>ERP</b></span></div>
+		`<div class="wrap"><div class="row logo" data-identity></div>
  <nav>${home ? "" : ` ${["employees", "users"].map((k, i) => btn(k, icon(["people", "shield", "exit"][i]) + t(labels[k]), current === k ? "on" : "")).join("")}`}</nav>
  <div class="row"><span class="demo">${t("Read only|للقراءة فقط")}</span>${btn("lang", icon("globe") + t("العربية|English"))}</div></div>`;
+	PharmaAppearance.identity(document.querySelector("[data-identity]"), ar ? "ar" : "en");
 	const main = document.querySelector("main");
 	if (home) {
 		main.innerHTML = administration();

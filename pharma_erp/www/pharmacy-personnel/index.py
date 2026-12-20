@@ -2,6 +2,8 @@ import json
 
 import frappe
 
+from pharma_erp.appearance import configure
+
 no_cache = 1
 
 EMPLOYEE_FIELDS = ["name", "employee_name", "designation", "branch", "company", "status", "user_id"]
@@ -18,10 +20,8 @@ def get_context(context):
 	views = ("administration", "wizard", "review", "lifecycle")
 	view = frappe.form_dict.get("view")
 	context.personnel_view = view if view in views else "directory"
-	language = frappe.form_dict.get("locale")
-	context.directory_language = language if language in ("ar", "en") else (
-		"ar" if frappe.local.lang == "ar" else "en"
-	)
+	configure(context, frappe)
+	context.directory_language = context.locale
 	if context.personnel_view == "directory":
 		context.personnel_json = json.dumps(directory(), ensure_ascii=False)
 

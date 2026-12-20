@@ -1,0 +1,116 @@
+{% if desk_header %}<meta name="pharma-desk" content="{{ desk_header | forceescape }}">{% else %}
+{% set ar = locale == "ar" %}
+{% set home = "الرئيسية" if ar else "Home" %}
+{% set icons = {
+"masters":"M3 5q9-5 18 0v14q-9 5-18 0z M3 5q9 5 18 0 M3 12q9 5 18 0",
+"account":"M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M4 21v-2q0-5 8-5t8 5v2",
+"panel":"M3 4h18v16H3z M10 4v16",
+"home":"M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z",
+"daily":"M3 5h18v11H3z M7 20h10 M12 16v4 M8 10h8 M12 7v6",
+"inventory":"M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5",
+"procurement":"M2 3h3l3 13h11l3-9H6 M10 20a1 1 0 1 1-2 0 1 1 0 0 1 2 0 M20 20a1 1 0 1 1-2 0 1 1 0 0 1 2 0",
+"delivery":"M2 17V5h12v12H8 M2 17h2 M14 9h4l4 5v3h-2 M14 17h2 M8 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M20 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+"shifts":"M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2 M2 10h20 M6 15h4",
+"reports":"M3 3v18h18 M8 16v-4 M13 16V6 M18 16V9",
+"accounting":"M3 9l9-6 9 6z M6 12v6 M12 12v6 M18 12v6 M3 21h18",
+"administration":"M4 6h8m4 0h4 M4 12h3m4 0h9 M4 18h10m4 0h2 M16 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M11 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M18 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0",
+"globe":"M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0 M2 12h20 M12 2Q4 12 12 22Q20 12 12 2",
+"search":"M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6",
+"grid":"M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+"arrow":"M5 12h14m-6-6 6 6-6 6", "next":"m9 6 6 6-6 6", "menu":"M3 6h18M3 12h18M3 18h18",
+"orders":"M9 5H5v16h14V5h-4 M9 3h6v4H9z M9 12h6 M9 16h4",
+"external":"M6 18 18 6M7 6h11v11", "close":"M6 6l12 12M18 6 6 18"
+} %}
+{% macro icon(name) -%}
+<svg aria-hidden="true" class="i-{{ name }}" viewBox="0 0 24 24" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" fill="none"><path d="{{ icons[name] }}"/></svg>
+{%- endmacro %}
+<!doctype html>
+<html lang="{{ locale }}" dir="{{ 'rtl' if ar else 'ltr' }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; font-src data:; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>{{ home }} · {{ brand_name | e }}</title>
+<link rel="stylesheet" href="/assets/pharma_erp/personnel/fonts.css">
+<link rel="stylesheet" href="/assets/pharma_erp/home/home.css?v=branding-r1">
+<link rel="stylesheet" href="/assets/pharma_erp/appearance/shared.css">
+<script defer src="/assets/pharma_erp/appearance/shared.js"></script>
+<script defer src="/assets/pharma_erp/home/home.js"></script>
+</head>
+<body id="top" data-brand="{{ brand_json | forceescape }}" data-form-token="{{ form_token | e }}">
+{% set sections = "الأقسام" if ar else "Sections" %}
+{% set access = "وصول سريع" if ar else "Quick access" %}
+{% set search = "ابحث عن صفحة أو تقرير" if ar else "Find a page or report" %}
+{% macro alternatives() %}
+{% if workspace %}<a href="/app/pharmacy">{{ icon("grid") }}{{ "مساحة عمل الصيدلية" if ar else "Pharmacy Workspace" }}</a>{% endif %}
+<a href="/app">{{ "مكتب ERPNext" if ar else "ERPNext Desk" }}{{ icon("external") }}</a>
+{% endmacro %}
+<header>
+  <div class="bar">
+    <button type="button" id="open" aria-controls="sidebar" aria-expanded="false" aria-label="{{ sections }}">{{ icon("menu") }}</button>
+    <button id="collapse" aria-controls="sidebar" aria-expanded="true" aria-label="{{ 'تبديل القائمة' if ar else 'Toggle sidebar' }}">{{ icon("panel") }}</button>
+    <a class="brand" href="#top" data-identity>{{ brand_name | e }}</a>
+    <div class="alternatives">{{ alternatives() }}</div>
+    <a class="language" lang="{{ 'en' if ar else 'ar' }}" href="?locale={{ 'en' if ar else 'ar' }}">{{ icon("globe") }}{{ "English" if ar else "العربية" }}</a>
+    <details class="account">
+      <summary aria-label="{{ 'حسابي' if ar else 'My account' }}">{{ icon("account") }}<span>{{ (account or ("حسابي" if ar else "Account")) | e }}</span></summary>
+      <div>
+        {% if account %}<strong>{{ account | e }}</strong>{% endif %}
+        {% if branch %}<small>{{ branch | e }}</small>{% endif %}
+        {% if profile %}<a href="/app/user-profile">{{ "ملفي الشخصي" if ar else "My profile" }}</a>{% endif %}
+        <button id="logout">{{ "تسجيل الخروج" if ar else "Log out" }}</button>
+        <p hidden role="alert">{{ "تعذر تسجيل الخروج" if ar else "Could not log out" }}</p>
+      </div>
+    </details>
+  </div>
+</header>
+<div class="layout">
+  <div class="shade" hidden></div>
+  <aside id="sidebar" aria-label="{{ sections }}">
+    <nav>
+      <button id="close" aria-label="{{ 'إغلاق' if ar else 'Close' }}">{{ icon("close") }}</button>
+      <a href="#top" aria-current="location">{{ icon("home") }}{{ home }}</a>
+      {% if groups %}<h2>{{ sections }}</h2>{% endif %}
+      {% for group in groups %}
+      <a href="#{{ group.id }}">{{ icon(group.id) }}{{ group.label }}</a>
+      {% endfor %}
+      <div class="alternatives">{{ alternatives() }}</div>
+    </nav>
+  </aside>
+  <main>
+    <div class="heading">
+      <h1>{{ home }}</h1>
+      {% if groups %}
+      <label>{{ icon("search") }}<input type="search" autocomplete="off" aria-label="{{ search }}" placeholder="{{ search }}"><kbd>/</kbd></label>
+      {% endif %}
+    </div>
+    {% if shortcuts %}
+    <section class="quick">
+      <h2>{{ access }}</h2>
+      <div>
+      {% for link in shortcuts %}
+        <a href="{{ link.url | e }}"><span>{{ icon("orders" if link.id == "orders" else link.icon) }}</span>{{ link.label }}{{ icon("arrow") }}</a>
+      {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+    <div class="cards">
+      {% for group in groups %}
+      <section id="{{ group.id }}" tabindex="-1">
+        <h2><span>{{ icon(group.id) }}</span>{{ group.label }}</h2>
+        {% for link in group.links %}
+        <a href="{{ link.url | e }}" data-id="{{ link.id }}">{{ link.label }}{{ icon("next") }}</a>
+        {% endfor %}
+        {% if group.id == "administration" and group.links | selectattr("id","equalto","personnel") | list %}
+        <small>{{ "شؤون الموظفين للقراءة فقط · الإجراءات للمعاينة فقط" if ar else "Personnel is read only · Actions are previews only" }}</small>
+        {% endif %}
+      </section>
+      {% endfor %}
+    </div>
+    <p role="status" hidden>{{ "لا توجد نتائج مطابقة" if ar else "No matching pages or reports" }}</p>
+    {% if not groups %}<p>{{ "لا توجد روابط متاحة لهذا الحساب." if ar else "No shortcuts are available for this account." }}</p>{% endif %}
+  </main>
+</div>
+</body>
+</html>
+{% endif %}

@@ -1,13 +1,22 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src data:; form-action 'none'; base-uri 'none'">
-<title>Pharma ERP</title><link rel="stylesheet" href="/assets/pharma_erp/personnel/fonts.css"><link rel="stylesheet" href="/assets/pharma_erp/personnel/ui.css"></head>
-<body lang="{{ directory_language }}" data-view="{{ personnel_view }}"
+<html lang="{{ directory_language }}" dir="{{ 'rtl' if directory_language == 'ar' else 'ltr' }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src data:; img-src data:; form-action 'none'; base-uri 'none'">
+<title>{{ brand_name | e }}</title><link rel="stylesheet" href="/assets/pharma_erp/personnel/fonts.css"><link rel="stylesheet" href="/assets/pharma_erp/personnel/ui.css?v=branding-r1"><link rel="stylesheet" href="/assets/pharma_erp/appearance/shared.css?v=branding-r1"></head>
+<body class="personnel" data-brand="{{ brand_json | forceescape }}" lang="{{ directory_language }}" data-view="{{ personnel_view }}"
 {% if personnel_view == "directory" %}data-directory="{{ personnel_json | forceescape }}"{% endif %}>
-<header></header><main></main>
+<script src="/assets/pharma_erp/appearance/shared.js?v=branding-r1"></script>
+<header></header>
+{% if frappe.db.get_value("User", {"name": frappe.session.user, "enabled": 1}, "user_type") == "System User" %}
+<div class="wrap" style="min-height:0;padding-top:0">
+<a lang="en" class="destination flat" href="/pharma-home?locale=en">Home</a>
+<a lang="ar" class="destination flat" href="/pharma-home?locale=ar">الرئيسية</a>
+</div>
+<style>html[lang="ar"] .wrap>a[lang="en"],html[lang="en"] .wrap>a[lang="ar"]{display:none}</style>
+{% endif %}
+<main></main>
 {% if personnel_view in ("wizard", "review", "lifecycle") %}
-<script src="/assets/pharma_erp/personnel/preview.js"></script>
+<script src="/assets/pharma_erp/personnel/preview.js?v=branding-r1"></script>
 {% else %}
-<script src="/assets/pharma_erp/personnel/directory.js"></script>
+<script src="/assets/pharma_erp/personnel/directory.js?v=branding-r1"></script>
 {% endif %}
 </body></html>
