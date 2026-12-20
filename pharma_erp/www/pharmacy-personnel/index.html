@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src data:; form-action 'none'; base-uri 'none'">
+<title>Pharma ERP</title><link rel="stylesheet" href="/assets/pharma_erp/personnel/fonts.css"><link rel="stylesheet" href="/assets/pharma_erp/personnel/ui.css"></head>
+<body lang="{{ directory_language }}" data-view="{{ personnel_view }}"
+{% if personnel_view == "directory" %}data-directory="{{ personnel_json | forceescape }}"{% endif %}>
+<header></header><main></main>
+{% if personnel_view in ("wizard", "review", "lifecycle") %}
+<script src="/assets/pharma_erp/personnel/preview.js"></script>
+{% else %}
+<script src="/assets/pharma_erp/personnel/directory.js"></script>
+{% endif %}
+</body></html>
